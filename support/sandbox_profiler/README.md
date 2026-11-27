@@ -114,8 +114,8 @@ without consulting the profiler host's filesystem. An independently observed
 directory can still receive a directory grant; normalization removes descendants
 already covered by that observed ancestor, without inventing ancestor grants.
 
-Syscall results and errno remain in the trace and observation log. Successful opens
-alone update descriptor tracking. A nonexistent pathname is still emitted as a
+Syscall results and errno remain in the trace and observation log.
+A nonexistent pathname is still emitted as a
 candidate entry in its permission array. The generated loop checks `Path::exists()`
 when constructing the profile and skips missing sources, matching the built-in
 worker profiles. Failed probes remain in the trace and report, and existing paths
@@ -201,8 +201,9 @@ syscall access and captured metadata. For example, read-only access through
 `/work/config` to `/shared/config` generates
 `.read(...)` grants for both paths. If the initial working directory is `/work`,
 the requested grant becomes `cwd.join("config")` and the accessed grant stays
-`/shared/config`. FD tracking uses the captured accessed path, or the requested
-absolute path when no inspected path is available. Equal paths are recorded once;
+`/shared/config`. Filesystem resolution uses the trace's recorded `path_base`
+and `path_metadata.path`; the profiler tracks only network FD scopes.
+Equal paths are recorded once;
 unavailable metadata retains the requested-path behavior. Root, `/proc`, and `/tmp`
 exclusions apply to each path.
 

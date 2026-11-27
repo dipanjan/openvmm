@@ -52,35 +52,12 @@ struct TraceAnalysis {
     observed_syscalls: BTreeSet<String>,
 
     initial_cwd: Option<PathBuf>,
-    fd_to_path_map: BTreeMap<i64, TrackedFd>,
+    network_fd_scopes: BTreeMap<i64, sandbox::Network>,
 
     absolute_grants: FilesystemGrants,
     cwd_grants: FilesystemGrants,
 
     policy_network: sandbox::Network,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TrackedFd {
-    Filesystem { absolute_path: PathBuf },
-    Network { scope: sandbox::Network },
-}
-
-impl TrackedFd {
-    #[cfg(test)]
-    fn absolute_path(&self) -> Option<&PathBuf> {
-        match self {
-            Self::Filesystem { absolute_path, .. } => Some(absolute_path),
-            Self::Network { .. } => None,
-        }
-    }
-
-    fn network_scope(&self) -> Option<sandbox::Network> {
-        match self {
-            Self::Network { scope } => Some(*scope),
-            Self::Filesystem { .. } => None,
-        }
-    }
 }
 
 /// Filesystem grants sharing a single absolute or worker-CWD-relative anchor.
@@ -239,7 +216,7 @@ fn ingest_trace(
     // Each trace comes from a separate worker run with its own file descriptors
     // and working directory. Clear the previous run's state so it cannot affect
     // how this trace is interpreted, while keeping the accumulated observations.
-    trace_analysis.fd_to_path_map.clear();
+    trace_analysis.network_fd_scopes.clear();
     trace_analysis.initial_cwd = None;
 
     let file = fs_err::File::open(trace_file)
@@ -313,25 +290,9 @@ fn parse_event_args(event: &Value) -> [u64; 6] {
     syscall_args
 }
 
-// open("/tmp/data", O_RDONLY) = 3
-// dup(3) = 7
-// close(3) = 0
-//
-// open associates descriptor 3 with /tmp/data. dup creates descriptor 7 for the
-// same file, so this function copies 3's mapping to 7. close removes only 3's
-// mapping; 7 still refers to /tmp/data, while 3 can be reused for another resource.
-//
-// Tracking duplication is needed to resolve relative paths accessed through
-// duplicated directory descriptors:
-//
-// open("/var/lib/openvmm", O_DIRECTORY) = 3
-// dup(3) = 7
-// openat(7, "state/data", O_RDONLY) = 8
-//
-// To resolve "state/data" to /var/lib/openvmm/state/data, the profiler must know
-// that descriptor 7 refers to the same directory as 3. Copying the mapping keeps
-// this association even if 3 is subsequently closed. The path resolver uses this
-// mapping as a fallback when the trace does not contain an explicit directory base.
+// Preserve socket scopes across descriptor duplication and remove them on close.
+// Example: connect(3, loopback), dup(3) = 7, close(3), sendto(7, no address).
+// Descriptor 7 retains the loopback scope even after descriptor 3 is closed.
 fn track_fd_lifecycle(
     syscall: &str,
     syscall_args: [u64; 6],
@@ -341,44 +302,44 @@ fn track_fd_lifecycle(
     match syscall {
         // dup(oldfd) -> newfd: syscall_args[0] is oldfd.
         // On success, retval holds the newly allocated descriptor, newfd.
-        "dup" => map_fd_to_path(syscall_args[0], retval, trace_analysis),
+        "dup" => copy_network_fd_scope(syscall_args[0], retval, trace_analysis),
 
         // dup2(oldfd, newfd) -> newfd: syscall_args[0] is oldfd; syscall_args[1] is newfd.
         // On success, retval holds newfd, the requested descriptor in syscall_args[1].
-        "dup2" => map_fd_to_path(syscall_args[0], retval, trace_analysis),
+        "dup2" => copy_network_fd_scope(syscall_args[0], retval, trace_analysis),
 
         // dup3(oldfd, newfd, flags) -> newfd: syscall_args[0..=2] hold the three arguments.
         // On success, retval holds newfd, the requested descriptor in syscall_args[1].
-        "dup3" => map_fd_to_path(syscall_args[0], retval, trace_analysis),
+        "dup3" => copy_network_fd_scope(syscall_args[0], retval, trace_analysis),
 
         // fcntl(fd, cmd, minfd) -> newfd: syscall_args[0..=2] hold the three arguments.
         // Handle only F_DUPFD (0) and F_DUPFD_CLOEXEC (1030).
         // On success, retval holds newfd, the allocated descriptor >= minfd.
         "fcntl" if matches!(syscall_args[1], 0 | 1030) => {
-            map_fd_to_path(syscall_args[0], retval, trace_analysis);
+            copy_network_fd_scope(syscall_args[0], retval, trace_analysis);
         }
 
         // close(fd) -> 0 on success: syscall_args[0] is fd; retval holds 0 on success.
         // Check retval here and remove syscall_args[0]; retval is a status, not a descriptor.
         "close" if retval == Some(0) => {
             let fd = syscall_args[0] as i64;
-            trace_analysis.fd_to_path_map.remove(&fd);
+            trace_analysis.network_fd_scopes.remove(&fd);
         }
 
         _ => {}
     }
 }
 
-// Copy old_fd's tracked file paths and network scope to new_fd.
-fn map_fd_to_path(old_fd: u64, new_fd: Option<i64>, trace_analysis: &mut TraceAnalysis) {
+// Copy the source socket's scope; duplicating an untracked FD replaces any socket entry.
+fn copy_network_fd_scope(old_fd: u64, new_fd: Option<i64>, trace_analysis: &mut TraceAnalysis) {
     let Some(new_fd) = new_fd.filter(|fd| *fd >= 0) else {
         return;
     };
     let old_fd = old_fd as i64;
-    if let Some(resource) = trace_analysis.fd_to_path_map.get(&old_fd).cloned() {
-        trace_analysis.fd_to_path_map.insert(new_fd, resource);
+    if let Some(scope) = trace_analysis.network_fd_scopes.get(&old_fd).copied() {
+        trace_analysis.network_fd_scopes.insert(new_fd, scope);
     } else {
-        trace_analysis.fd_to_path_map.remove(&new_fd);
+        trace_analysis.network_fd_scopes.remove(&new_fd);
     }
 }
 
@@ -452,20 +413,6 @@ fn track_filesystem_access(
             file_type,
             is_exec,
             trace_analysis,
-        );
-    }
-
-    // Record the absolute target of the FD returned by a successful open.
-    // Use the inspected accessed path, or the requested path as fallback.
-    if matches!(syscall, "open" | "openat")
-        && let Some(fd) = retval.filter(|fd| *fd >= 0)
-        && let Some(path) = accessed_path.as_ref().or(requested_path.as_ref())
-    {
-        trace_analysis.fd_to_path_map.insert(
-            fd,
-            TrackedFd::Filesystem {
-                absolute_path: path.clone(),
-            },
         );
     }
 }
@@ -765,12 +712,9 @@ fn track_network_access(
                     .observed_network
                     .insert(format!("{} (address family)", address_family_name(domain)));
                 if matches!(domain, AF_INET | AF_INET6) {
-                    trace_analysis.fd_to_path_map.insert(
-                        fd,
-                        TrackedFd::Network {
-                            scope: sandbox::Network::None,
-                        },
-                    );
+                    trace_analysis
+                        .network_fd_scopes
+                        .insert(fd, sandbox::Network::None);
                 }
             }
         }
@@ -778,9 +722,9 @@ fn track_network_access(
         "accept4" => {
             if let (Some(listener_scope), Some(accepted_fd)) = (
                 trace_analysis
-                    .fd_to_path_map
+                    .network_fd_scopes
                     .get(&(syscall_args[0] as i64))
-                    .and_then(TrackedFd::network_scope),
+                    .copied(),
                 retval.filter(|retval| *retval >= 0),
             ) {
                 // If the trace does not show whether the listener is bound
@@ -794,9 +738,7 @@ fn track_network_access(
                 trace_analysis
                     .observed_network
                     .insert(format!("fd {} (network descriptor)", syscall_args[0]));
-                trace_analysis
-                    .fd_to_path_map
-                    .insert(accepted_fd, TrackedFd::Network { scope });
+                trace_analysis.network_fd_scopes.insert(accepted_fd, scope);
                 trace_analysis.policy_network = trace_analysis.policy_network.max(scope);
             }
         }
@@ -808,11 +750,7 @@ fn track_network_access(
                     .observed_network
                     .insert(format!("{endpoint} (endpoint)"));
                 widen_network_fd(fd, scope, trace_analysis);
-            } else if let Some(current_scope) = trace_analysis
-                .fd_to_path_map
-                .get(&fd)
-                .and_then(TrackedFd::network_scope)
-            {
+            } else if let Some(current_scope) = trace_analysis.network_fd_scopes.get(&fd).copied() {
                 let (scope, endpoint) = {
                     // sendto without an address uses the socket's connected
                     // peer, so keep its known scope. For other missing address
@@ -835,11 +773,7 @@ fn track_network_access(
             if retval.is_some_and(|retval| retval >= 0) =>
         {
             let fd = syscall_args[0] as i64;
-            if let Some(scope) = trace_analysis
-                .fd_to_path_map
-                .get(&fd)
-                .and_then(TrackedFd::network_scope)
-            {
+            if let Some(scope) = trace_analysis.network_fd_scopes.get(&fd).copied() {
                 // Successful I/O proves that networking is required. If no
                 // endpoint was decoded, use Unrestricted because the trace
                 // does not show that the traffic stayed on loopback.
@@ -890,16 +824,13 @@ fn socket_address_scope(decoded_args: Option<&Value>) -> Option<(sandbox::Networ
 // later loopback event must not undo an earlier unrestricted event.
 fn widen_network_fd(fd: i64, scope: sandbox::Network, trace_analysis: &mut TraceAnalysis) {
     let current = trace_analysis
-        .fd_to_path_map
+        .network_fd_scopes
         .get(&fd)
-        .and_then(TrackedFd::network_scope)
+        .copied()
         .unwrap_or_default();
-    trace_analysis.fd_to_path_map.insert(
-        fd,
-        TrackedFd::Network {
-            scope: current.max(scope),
-        },
-    );
+    trace_analysis
+        .network_fd_scopes
+        .insert(fd, current.max(scope));
     trace_analysis.policy_network = trace_analysis.policy_network.max(scope);
 }
 
@@ -1331,10 +1262,6 @@ mod tests {
             for path in ["/aliases/item", "/targets/item"] {
                 assert!(has_generated_grant(&source, method, path), "{source}");
             }
-            assert_eq!(
-                analysis.fd_to_path_map[&5].absolute_path(),
-                Some(&PathBuf::from("/targets/item"))
-            );
         }
     }
 
@@ -1630,10 +1557,6 @@ mod tests {
             BTreeSet::from([PathBuf::from("/shared/data/child/../file")])
         );
         assert!(analysis.cwd_grants.policy_read_write_paths.is_empty());
-        assert_eq!(
-            analysis.fd_to_path_map[&6].absolute_path(),
-            Some(&PathBuf::from("/shared/data/child/../file"))
-        );
     }
 
     #[test]
@@ -1669,10 +1592,6 @@ mod tests {
                 has_generated_grant(&source, "read", "/targets/item"),
                 "{source}"
             );
-            assert_eq!(
-                analysis.fd_to_path_map[&5].absolute_path(),
-                Some(&PathBuf::from("/targets/item"))
-            );
         }
     }
 
@@ -1693,12 +1612,6 @@ mod tests {
                 "/work/alias, RO, SUCCESS".to_string(),
                 "/shared/data, RO, SUCCESS".to_string(),
             ])
-        );
-        assert_eq!(
-            analysis.fd_to_path_map[&5],
-            TrackedFd::Filesystem {
-                absolute_path: PathBuf::from("/shared/data"),
-            }
         );
         assert_eq!(
             analysis.cwd_grants.policy_read_paths,
@@ -1724,7 +1637,6 @@ mod tests {
             })]);
             assert!(analysis.absolute_grants.is_empty());
             assert!(analysis.cwd_grants.is_empty());
-            assert!(analysis.fd_to_path_map.is_empty());
             assert!(analysis.observed_filesystem_paths.is_empty());
         }
     }
@@ -1747,7 +1659,6 @@ mod tests {
             has_generated_grant(&source, "read", "/shared/data"),
             "{source}"
         );
-        assert!(analysis.fd_to_path_map.is_empty());
         assert_eq!(
             analysis.observed_filesystem_paths,
             BTreeSet::from([
@@ -1771,7 +1682,6 @@ mod tests {
             has_generated_grant(&source, "read", "/shared/data"),
             "{source}"
         );
-        assert!(analysis.fd_to_path_map.is_empty());
     }
 
     #[test]
@@ -1801,12 +1711,6 @@ mod tests {
                 "/unrelated/alias, RO, SUCCESS".to_string(),
                 "/shared/data, RO, SUCCESS".to_string(),
             ])
-        );
-        assert_eq!(
-            analysis.fd_to_path_map[&5],
-            TrackedFd::Filesystem {
-                absolute_path: PathBuf::from("/shared/data"),
-            }
         );
     }
 
@@ -2226,16 +2130,7 @@ mod tests {
                 if flags == 0 { "RO" } else { "RW" },
                 if retval >= 0 { "SUCCESS" } else { "EACCES" }
             )));
-            if retval >= 0 {
-                assert_eq!(
-                    analysis.fd_to_path_map.get(&retval),
-                    Some(&TrackedFd::Filesystem {
-                        absolute_path: PathBuf::from(path),
-                    })
-                );
-            }
         }
-        assert_eq!(analysis.fd_to_path_map.len(), 7);
         assert!(has_generated_grant(
             &source,
             "device",
@@ -2276,14 +2171,7 @@ mod tests {
                 }
             }),
         ]);
-        assert!(!analysis.fd_to_path_map.contains_key(&5));
-        for (fd, relative) in [(7, "state"), (8, "state/data")] {
-            assert_eq!(
-                analysis.fd_to_path_map.get(&fd),
-                Some(&TrackedFd::Filesystem {
-                    absolute_path: Path::new("/captured-only/work").join(relative),
-                })
-            );
+        for relative in ["state", "state/data"] {
             assert!(
                 analysis
                     .cwd_grants
@@ -2521,7 +2409,7 @@ mod tests {
     }
 
     #[test]
-    fn tracks_duplicated_filesystem_fds_and_resolves_recorded_bases() {
+    fn resolves_recorded_bases_after_filesystem_fd_duplication() {
         let mut trace_analysis = TraceAnalysis::default();
         track_test_filesystem_access(
             "openat",
@@ -2550,34 +2438,6 @@ mod tests {
             &mut trace_analysis,
         );
 
-        assert_eq!(
-            trace_analysis
-                .fd_to_path_map
-                .get(&8)
-                .and_then(TrackedFd::absolute_path),
-            Some(&PathBuf::from("/var/lib/openvmm"))
-        );
-        assert_eq!(
-            trace_analysis
-                .fd_to_path_map
-                .get(&10)
-                .and_then(TrackedFd::absolute_path),
-            Some(&PathBuf::from("/var/lib/openvmm"))
-        );
-        assert_eq!(
-            trace_analysis
-                .fd_to_path_map
-                .get(&12)
-                .and_then(TrackedFd::absolute_path),
-            Some(&PathBuf::from("/var/lib/openvmm"))
-        );
-        assert_eq!(
-            trace_analysis
-                .fd_to_path_map
-                .get(&9)
-                .and_then(TrackedFd::absolute_path),
-            Some(&PathBuf::from("/var/lib/openvmm/state/../state/data"))
-        );
         assert!(
             trace_analysis
                 .observed_filesystem_paths
@@ -2603,7 +2463,6 @@ mod tests {
             &mut trace_analysis,
         );
 
-        assert!(!trace_analysis.fd_to_path_map.contains_key(&12));
         assert!(
             trace_analysis
                 .observed_filesystem_paths
@@ -2612,20 +2471,31 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_replacement_preserves_resource_kind_and_metadata() {
-        let filesystem = TrackedFd::Filesystem {
-            absolute_path: PathBuf::from("/capture/worker/config"),
-        };
-        let network = TrackedFd::Network {
-            scope: sandbox::Network::Loopback,
-        };
+    fn descriptor_replacement_preserves_or_removes_network_scopes() {
+        let network = sandbox::Network::Loopback;
         let mut analysis = TraceAnalysis::default();
-        analysis.fd_to_path_map.insert(3, network.clone());
-        analysis.fd_to_path_map.insert(7, filesystem.clone());
-        analysis.fd_to_path_map.insert(9, filesystem.clone());
+        analysis.network_fd_scopes.insert(3, network);
+        analysis
+            .network_fd_scopes
+            .insert(7, sandbox::Network::Unrestricted);
+        track_test_filesystem_access(
+            "openat",
+            [AT_FDCWD, 0, 0, 0, 0, 0],
+            FilePath {
+                syscall_path_arg: "/capture/worker/config",
+                ..Default::default()
+            },
+            Some(9),
+            None,
+            &mut analysis,
+        );
+        assert_eq!(
+            analysis.network_fd_scopes,
+            BTreeMap::from([(3, network), (7, sandbox::Network::Unrestricted)])
+        );
 
         track_fd_lifecycle("dup2", [3, 7, 0, 0, 0, 0], Some(7), &mut analysis);
-        assert_eq!(analysis.fd_to_path_map.get(&7), Some(&network));
+        assert_eq!(analysis.network_fd_scopes.get(&7), Some(&network));
         track_network_access(
             "sendto",
             [7, 0, 0, 0, 0, 0],
@@ -2636,20 +2506,57 @@ mod tests {
         );
         assert_eq!(analysis.policy_network, sandbox::Network::Loopback);
 
-        track_fd_lifecycle("dup3", [9, 7, 0, 0, 0, 0], Some(7), &mut analysis);
-        assert_eq!(analysis.fd_to_path_map.get(&7), Some(&filesystem));
         track_fd_lifecycle("dup2", [7, 7, 0, 0, 0, 0], Some(7), &mut analysis);
-        assert_eq!(analysis.fd_to_path_map.get(&7), Some(&filesystem));
+        assert_eq!(analysis.network_fd_scopes.get(&7), Some(&network));
 
         track_fd_lifecycle("dup2", [3, 7, 0, 0, 0, 0], Some(-9), &mut analysis);
-        map_fd_to_path(3, None, &mut analysis);
+        copy_network_fd_scope(3, None, &mut analysis);
         track_fd_lifecycle("close", [7, 0, 0, 0, 0, 0], Some(-9), &mut analysis);
-        assert_eq!(analysis.fd_to_path_map.get(&7), Some(&filesystem));
+        assert_eq!(analysis.network_fd_scopes.get(&7), Some(&network));
+        track_fd_lifecycle("dup3", [9, 7, 0, 0, 0, 0], Some(7), &mut analysis);
+        assert!(!analysis.network_fd_scopes.contains_key(&7));
+        track_fd_lifecycle("dup2", [3, 7, 0, 0, 0, 0], Some(7), &mut analysis);
         track_fd_lifecycle("close", [7, 0, 0, 0, 0, 0], Some(0), &mut analysis);
-        assert!(!analysis.fd_to_path_map.contains_key(&7));
+        assert!(!analysis.network_fd_scopes.contains_key(&7));
 
         track_fd_lifecycle("dup2", [99, 3, 0, 0, 0, 0], Some(3), &mut analysis);
-        assert!(!analysis.fd_to_path_map.contains_key(&3));
+        assert!(!analysis.network_fd_scopes.contains_key(&3));
+    }
+
+    #[test]
+    fn duplicated_sockets_retain_scope_after_source_close() {
+        for (syscall, args) in [
+            ("dup", [3, 0, 0, 0, 0, 0]),
+            ("dup2", [3, 7, 0, 0, 0, 0]),
+            ("dup3", [3, 7, 0, 0, 0, 0]),
+            ("fcntl", [3, 0, 7, 0, 0, 0]),
+            ("fcntl", [3, 1030, 7, 0, 0, 0]),
+        ] {
+            let mut analysis = TraceAnalysis::default();
+            analysis
+                .network_fd_scopes
+                .insert(3, sandbox::Network::Loopback);
+            track_fd_lifecycle(syscall, args, Some(7), &mut analysis);
+            track_fd_lifecycle("close", [3, 0, 0, 0, 0, 0], Some(0), &mut analysis);
+            track_network_access(
+                "sendto",
+                [7, 0, 0, 0, 0, 0],
+                Some(1),
+                None,
+                None,
+                &mut analysis,
+            );
+            assert_eq!(
+                analysis.policy_network,
+                sandbox::Network::Loopback,
+                "{syscall}"
+            );
+            assert_eq!(
+                analysis.network_fd_scopes,
+                BTreeMap::from([(7, sandbox::Network::Loopback)]),
+                "{syscall}"
+            );
+        }
     }
 
     #[test]
@@ -2757,11 +2664,10 @@ mod tests {
                 PathBuf::from("/missing/state/data"),
             ])
         );
-        assert!(trace_analysis.fd_to_path_map.is_empty());
     }
 
     #[test]
-    fn requested_permissions_combine_without_tracking_failed_descriptors() {
+    fn requested_permissions_combine_across_failed_and_successful_opens() {
         let mut trace_analysis = TraceAnalysis::default();
         track_test_filesystem_access(
             "openat",
@@ -2792,18 +2698,10 @@ mod tests {
             trace_analysis.absolute_grants.policy_read_write_paths,
             BTreeSet::from([PathBuf::from("/var/lib/openvmm/state")])
         );
-        assert!(!trace_analysis.fd_to_path_map.contains_key(&-13));
-        assert_eq!(
-            trace_analysis
-                .fd_to_path_map
-                .get(&0)
-                .and_then(TrackedFd::absolute_path),
-            Some(&PathBuf::from("/var/lib/openvmm/state"))
-        );
     }
 
     #[test]
-    fn relative_paths_require_recorded_bases_even_with_tracked_fds() {
+    fn relative_paths_require_recorded_bases_even_after_observed_opens() {
         let mut events = vec![
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
@@ -2894,7 +2792,6 @@ mod tests {
                 .policy_read_write_paths
                 .is_empty()
         );
-        assert!(trace_analysis.fd_to_path_map.is_empty());
     }
 
     #[test]
@@ -2952,7 +2849,6 @@ mod tests {
                 .policy_read_write_paths
                 .is_empty()
         );
-        assert!(trace_analysis.fd_to_path_map.is_empty());
     }
 
     #[test]
@@ -3546,8 +3442,8 @@ mod tests {
     }
 
     #[test]
-    fn portable_fd_origins_follow_duplication_and_are_invalidated_on_replacement() {
-        let mut analysis = analyze_events(&[
+    fn portable_paths_use_recorded_bases_after_fd_duplication() {
+        let analysis = analyze_events(&[
             serde_json::json!({"event": "trace_started", "cwd": "/capture/worker"}),
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
@@ -3571,10 +3467,6 @@ mod tests {
                 .policy_read_write_paths
                 .contains(Path::new("config/state"))
         );
-        track_fd_lifecycle("dup2", [99, 8, 0, 0, 0, 0], Some(8), &mut analysis);
-        assert!(!analysis.fd_to_path_map.contains_key(&8));
-        track_fd_lifecycle("close", [5, 0, 0, 0, 0, 0], Some(0), &mut analysis);
-        assert!(!analysis.fd_to_path_map.contains_key(&5));
     }
 
     #[test]
