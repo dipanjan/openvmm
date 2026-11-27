@@ -240,7 +240,8 @@ for path in [
 
 This blanket grant permits read/execute access throughout the worker's current
 directory. It does not add write or device-I/O permissions. Observed CWD-relative
-grants are minimized separately. Normalization removes read/execute grants covered
+grants share `policy_filesystem` with absolute grants; each path's absolute or
+relative form identifies its anchor. Normalization removes read/execute grants covered
 by the blanket policy, including `"."`, and retains read-only, read-write, and device
 paths. Executable exceptions beneath read-only grants remain explicit. Paths
 containing `..` are retained because symlink traversal can resolve them outside CWD.
@@ -249,7 +250,8 @@ absolute.
 Writable descendants can overlap the blanket RX grant; the current sandbox's
 write/execute-overlap validation rejects such profiles. Sandbox enforcement is
 unchanged by this profiler policy.
-Normalization minimizes each path's grants independently. For example, a
+Normalization minimizes the unified grant set while keeping absolute and relative
+ancestor coverage separate. For example, a
 read-only open through `/etc/alias` followed by a read-write open directly on
 its target `/run/file` retains `.read("/etc/alias")` and
 `.read_write("/run/file")`. Execute-bit observations accumulate per path;

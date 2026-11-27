@@ -54,13 +54,11 @@ struct TraceAnalysis {
     initial_cwd: Option<PathBuf>,
     network_fd_scopes: BTreeMap<i64, sandbox::Network>,
 
-    absolute_grants: FilesystemGrants,
-    cwd_grants: FilesystemGrants,
-
+    policy_filesystem: FilesystemGrants,
     policy_network: sandbox::Network,
 }
 
-/// Filesystem grants sharing a single absolute or worker-CWD-relative anchor.
+/// Filesystem grants with absolute or worker-CWD-relative paths.
 #[derive(Debug, Default)]
 pub struct FilesystemGrants {
     /// Read-only paths.
@@ -73,6 +71,7 @@ pub struct FilesystemGrants {
     non_exec_paths: BTreeSet<PathBuf>,
 }
 
+#[cfg(test)]
 impl FilesystemGrants {
     fn is_empty(&self) -> bool {
         self.policy_read_paths.is_empty()
@@ -462,14 +461,9 @@ fn track_filesystem_path(
 
     // For a path beneath the recorded initial working directory, remove that
     // directory prefix. Keep other paths absolute.
-    let (grant_path, is_cwd_relative) =
-        make_path_cwd_relative(path, trace_analysis.initial_cwd.as_deref());
+    let grant_path = make_path_cwd_relative(path, trace_analysis.initial_cwd.as_deref());
     if is_grantable_path(path) {
-        let grants = if is_cwd_relative {
-            &mut trace_analysis.cwd_grants
-        } else {
-            &mut trace_analysis.absolute_grants
-        };
+        let grants = &mut trace_analysis.policy_filesystem;
 
         if is_device {
             grants.policy_device_paths.insert(grant_path.clone());
@@ -508,18 +502,17 @@ fn is_device(path: &Path, file_type: Option<&str>) -> bool {
 // Strip the initial working directory from an absolute path when it is a prefix.
 // With initial directory "/work", "/work/link/../config" becomes "link/../config",
 // "/work" becomes ".", and "/etc/config" stays absolute. Preserve "..".
-fn make_path_cwd_relative(absolute_path: &Path, initial_cwd: Option<&Path>) -> (PathBuf, bool) {
+fn make_path_cwd_relative(absolute_path: &Path, initial_cwd: Option<&Path>) -> PathBuf {
     if let Some(initial_cwd) = initial_cwd
         && let Ok(relative) = absolute_path.strip_prefix(initial_cwd)
     {
-        let path = if relative.as_os_str().is_empty() {
+        if relative.as_os_str().is_empty() {
             PathBuf::from(".")
         } else {
             relative.to_path_buf()
-        };
-        (path, true)
+        }
     } else {
-        (absolute_path.to_path_buf(), false)
+        absolute_path.to_path_buf()
     }
 }
 
@@ -548,14 +541,11 @@ fn describe_unresolved_path(
 
 // Apply multiple strategies to remove redundant filesystem grants.
 fn normalize_filesystem_grants(trace_analysis: &mut TraceAnalysis) {
-    // Remove absolute grants whose access is already provided by other grants.
+    // Remove grants whose access is already provided by other grants.
     // Keep separate grants when a child needs different permissions from its parent.
-    minimize_filesystem_grants(&mut trace_analysis.absolute_grants);
-    // Remove CWD-relative grants whose access is already provided by other grants.
-    // Keep separate grants when a child needs different permissions from its parent.
-    minimize_filesystem_grants(&mut trace_analysis.cwd_grants);
+    minimize_filesystem_grants(&mut trace_analysis.policy_filesystem);
     // Remove RX grants covered by blanket CWD RX.
-    remove_grants_covered_by_blanket_cwd_rx(&mut trace_analysis.cwd_grants);
+    remove_grants_covered_by_blanket_cwd_rx(&mut trace_analysis.policy_filesystem);
 }
 
 // Remove redundant CWD-relative RX grants; leaving other grant types unchanged.
@@ -570,12 +560,13 @@ fn remove_grants_covered_by_blanket_cwd_rx(grants: &mut FilesystemGrants) {
     let read_only_paths: Vec<_> = grants
         .policy_read_paths
         .iter()
-        .filter(|path| !is_path_executable(grants, path))
+        .filter(|path| !path.is_absolute() && !is_path_executable(grants, path))
         .cloned()
         .collect();
     let mut read_paths = std::mem::take(&mut grants.policy_read_paths);
     read_paths.retain(|path| {
-        !is_path_executable(grants, path)
+        path.is_absolute()
+            || !is_path_executable(grants, path)
             || path
                 .components()
                 .any(|component| component == Component::ParentDir)
@@ -985,7 +976,7 @@ fn render_profile(
 // lookup or non-UTF-8 CWD produces an empty string, which the existence check skips.
 fn render_filesystem_grants(source: &mut String, trace_analysis: &TraceAnalysis) {
     let mut groups: BTreeMap<&str, Vec<&Path>> = BTreeMap::new();
-    let grants = &trace_analysis.absolute_grants;
+    let grants = &trace_analysis.policy_filesystem;
     for path in &grants.policy_read_paths {
         let method = if !is_path_executable(grants, path)
             || grants
@@ -1003,24 +994,6 @@ fn render_filesystem_grants(source: &mut String, trace_analysis: &TraceAnalysis)
     for (method, paths) in [
         ("read_write", &grants.policy_read_write_paths),
         ("device", &grants.policy_device_paths),
-    ] {
-        groups
-            .entry(method)
-            .or_default()
-            .extend(paths.iter().map(PathBuf::as_path));
-    }
-    let cwd_grants = &trace_analysis.cwd_grants;
-    for path in &cwd_grants.policy_read_paths {
-        let method = if is_path_executable(cwd_grants, path) {
-            "read_exec"
-        } else {
-            "read"
-        };
-        groups.entry(method).or_default().push(path);
-    }
-    for (method, paths) in [
-        ("read_write", &cwd_grants.policy_read_write_paths),
-        ("device", &cwd_grants.policy_device_paths),
     ] {
         groups
             .entry(method)
@@ -1053,10 +1026,8 @@ fn render_filesystem_grants(source: &mut String, trace_analysis: &TraceAnalysis)
         }
         writeln!(source, "    ] {{").unwrap();
         writeln!(source, "        let path = std::path::Path::new(path);").unwrap();
-        if !cwd_grants.is_empty() {
-            writeln!(source, "        let resolved_path = cwd.join(path);").unwrap();
-            writeln!(source, "        let path = resolved_path.as_path();").unwrap();
-        }
+        writeln!(source, "        let resolved_path = cwd.join(path);").unwrap();
+        writeln!(source, "        let path = resolved_path.as_path();").unwrap();
         writeln!(source, "        if path.exists() {{").unwrap();
         writeln!(source, "            profile = profile.{method}(path);").unwrap();
         writeln!(source, "        }}").unwrap();
@@ -1330,7 +1301,7 @@ mod tests {
                 "path_metadata": {"type": "regular_file", "is_exec": false, "path": path}
             })]);
             assert_eq!(
-                analysis.absolute_grants.policy_read_paths,
+                analysis.policy_filesystem.policy_read_paths,
                 BTreeSet::from([PathBuf::from("/aliases/item")])
             );
         }
@@ -1516,13 +1487,12 @@ mod tests {
                 }),
             ]);
             assert_eq!(
-                analysis.cwd_grants.policy_read_paths,
-                relative_paths.into_iter().map(PathBuf::from).collect(),
-                "{requested} -> {accessed}"
-            );
-            assert_eq!(
-                analysis.absolute_grants.policy_read_paths,
-                absolute_paths.into_iter().map(PathBuf::from).collect(),
+                analysis.policy_filesystem.policy_read_paths,
+                relative_paths
+                    .into_iter()
+                    .chain(absolute_paths)
+                    .map(PathBuf::from)
+                    .collect(),
                 "{requested} -> {accessed}"
             );
             assert_eq!(
@@ -1553,10 +1523,9 @@ mod tests {
             }),
         ]);
         assert_eq!(
-            analysis.absolute_grants.policy_read_write_paths,
+            analysis.policy_filesystem.policy_read_write_paths,
             BTreeSet::from([PathBuf::from("/shared/data/child/../file")])
         );
-        assert!(analysis.cwd_grants.policy_read_write_paths.is_empty());
     }
 
     #[test]
@@ -1567,9 +1536,8 @@ mod tests {
             "decoded_args": {"path_base": "/work", "path": "config"}
         })]);
         assert!(analysis.initial_cwd.is_none());
-        assert!(analysis.cwd_grants.is_empty());
         assert_eq!(
-            analysis.absolute_grants.policy_read_paths,
+            analysis.policy_filesystem.policy_read_paths,
             BTreeSet::from([PathBuf::from("/work/config")])
         );
     }
@@ -1614,12 +1582,8 @@ mod tests {
             ])
         );
         assert_eq!(
-            analysis.cwd_grants.policy_read_paths,
-            BTreeSet::from([PathBuf::from("alias")])
-        );
-        assert_eq!(
-            analysis.absolute_grants.policy_read_paths,
-            BTreeSet::from([PathBuf::from("/shared/data")])
+            analysis.policy_filesystem.policy_read_paths,
+            BTreeSet::from([PathBuf::from("alias"), PathBuf::from("/shared/data")])
         );
     }
 
@@ -1635,8 +1599,7 @@ mod tests {
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "decoded_args": null,
                 "path_metadata": {"type": "regular_file", "is_exec": false, "path": path}
             })]);
-            assert!(analysis.absolute_grants.is_empty());
-            assert!(analysis.cwd_grants.is_empty());
+            assert!(analysis.policy_filesystem.is_empty());
             assert!(analysis.observed_filesystem_paths.is_empty());
         }
     }
@@ -1727,11 +1690,11 @@ mod tests {
                 "path_metadata": {"type": "unknown", "is_exec": null, "path": accessed_path}
             })]);
             assert_eq!(
-                analysis.absolute_grants.policy_device_paths,
+                analysis.policy_filesystem.policy_device_paths,
                 BTreeSet::from([PathBuf::from("/dev/alias")])
             );
             assert_eq!(
-                analysis.absolute_grants.policy_read_paths,
+                analysis.policy_filesystem.policy_read_paths,
                 BTreeSet::from([PathBuf::from("/objects/target")])
             );
         }
@@ -1753,11 +1716,11 @@ mod tests {
     fn removes_cwd_rx_grants_covered_by_blanket_access() {
         let mut analysis = TraceAnalysis::default();
         analysis
-            .cwd_grants
+            .policy_filesystem
             .policy_read_paths
             .extend([".", "libc.so.6", "glibc-hwcaps/x86-64-v2/libc.so.6"].map(PathBuf::from));
         normalize_filesystem_grants(&mut analysis);
-        assert!(analysis.cwd_grants.policy_read_paths.is_empty());
+        assert!(analysis.policy_filesystem.policy_read_paths.is_empty());
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         assert!(source.contains("cwd.to_str().unwrap_or_default()"));
         for path in [".", "libc.so.6", "glibc-hwcaps/x86-64-v2/libc.so.6"] {
@@ -1768,7 +1731,7 @@ mod tests {
     #[test]
     fn blanket_cwd_deduplication_preserves_restrictions_and_parent_components() {
         let mut analysis = TraceAnalysis::default();
-        analysis.cwd_grants.policy_read_paths.extend(
+        analysis.policy_filesystem.policy_read_paths.extend(
             [
                 "data",
                 "data/tool",
@@ -1779,21 +1742,21 @@ mod tests {
             ]
             .map(PathBuf::from),
         );
-        analysis.cwd_grants.path_executability_map.extend([
+        analysis.policy_filesystem.path_executability_map.extend([
             (PathBuf::from("config"), false),
             (PathBuf::from("data/tool"), true),
         ]);
         analysis
-            .cwd_grants
+            .policy_filesystem
             .policy_read_write_paths
             .insert(PathBuf::from("data/state"));
         analysis
-            .cwd_grants
+            .policy_filesystem
             .policy_device_paths
             .insert(PathBuf::from("data/device"));
         normalize_filesystem_grants(&mut analysis);
         assert_eq!(
-            analysis.cwd_grants.policy_read_paths,
+            analysis.policy_filesystem.policy_read_paths,
             ["data", "data/tool", "config", "alias/../tool", "../outside"]
                 .map(PathBuf::from)
                 .into()
@@ -1814,24 +1777,74 @@ mod tests {
     }
 
     #[test]
+    fn read_only_cwd_preserves_relative_and_absolute_executable_grants() {
+        let mut analysis = TraceAnalysis::default();
+        analysis
+            .policy_filesystem
+            .policy_read_paths
+            .extend([".", "tool", "/outside/tool"].map(PathBuf::from));
+        analysis
+            .policy_filesystem
+            .path_executability_map
+            .extend([(PathBuf::from("."), false), (PathBuf::from("tool"), true)]);
+        normalize_filesystem_grants(&mut analysis);
+        let source = render_profile("vm", "vm_worker", &analysis, &[]);
+        for (method, path) in [
+            ("read", "."),
+            ("read_exec", "tool"),
+            ("read_exec", "/outside/tool"),
+        ] {
+            assert!(has_generated_grant(&source, method, path), "{source}");
+        }
+    }
+
+    #[test]
+    fn absolute_and_relative_grants_keep_independent_ancestor_permissions() {
+        let mut analysis = TraceAnalysis::default();
+        analysis
+            .policy_filesystem
+            .policy_read_paths
+            .extend(["/data", "/data/tool", "data/tool", "/state", "library"].map(PathBuf::from));
+        analysis.policy_filesystem.path_executability_map.extend([
+            (PathBuf::from("/data"), false),
+            (PathBuf::from("/data/tool"), true),
+        ]);
+        analysis
+            .policy_filesystem
+            .policy_read_write_paths
+            .insert(PathBuf::from("state/file"));
+        normalize_filesystem_grants(&mut analysis);
+        let source = render_profile("vm", "vm_worker", &analysis, &[]);
+        for (method, path) in [
+            ("read", "/data"),
+            ("read_exec", "/data/tool"),
+            ("read_exec", "/state"),
+            ("read_write", "state/file"),
+        ] {
+            assert!(has_generated_grant(&source, method, path), "{source}");
+        }
+        for path in ["data/tool", "library"] {
+            assert!(!has_generated_grant(&source, "read_exec", path), "{source}");
+        }
+    }
+
+    #[test]
     fn emits_blanket_cwd_access_and_preserves_path_specific_grants() {
         let mut analysis = TraceAnalysis::default();
-        analysis.absolute_grants.policy_read_paths.extend([
+        analysis.policy_filesystem.policy_read_paths.extend([
             PathBuf::from("/sys/example"),
             PathBuf::from("/captured-only/library.so"),
         ]);
         analysis
-            .cwd_grants
+            .policy_filesystem
             .policy_read_paths
             .insert(PathBuf::from("library.so"));
         analysis
-            .cwd_grants
+            .policy_filesystem
             .path_executability_map
             .insert(PathBuf::from("library.so"), false);
-        for (grants, prefix) in [
-            (&mut analysis.absolute_grants, "/captured-only/"),
-            (&mut analysis.cwd_grants, ""),
-        ] {
+        for prefix in ["/captured-only/", ""] {
+            let grants = &mut analysis.policy_filesystem;
             grants
                 .policy_read_write_paths
                 .insert(PathBuf::from(format!("{prefix}state")));
@@ -1841,16 +1854,26 @@ mod tests {
         }
         normalize_filesystem_grants(&mut analysis);
         assert_eq!(
-            analysis.cwd_grants.policy_read_paths,
-            BTreeSet::from([PathBuf::from("library.so")])
+            analysis.policy_filesystem.policy_read_paths,
+            BTreeSet::from([
+                PathBuf::from("library.so"),
+                PathBuf::from("/sys/example"),
+                PathBuf::from("/captured-only/library.so"),
+            ])
         );
         assert_eq!(
-            analysis.cwd_grants.policy_read_write_paths,
-            BTreeSet::from([PathBuf::from("state")])
+            analysis.policy_filesystem.policy_read_write_paths,
+            BTreeSet::from([
+                PathBuf::from("state"),
+                PathBuf::from("/captured-only/state")
+            ])
         );
         assert_eq!(
-            analysis.cwd_grants.policy_device_paths,
-            BTreeSet::from([PathBuf::from("device")])
+            analysis.policy_filesystem.policy_device_paths,
+            BTreeSet::from([
+                PathBuf::from("device"),
+                PathBuf::from("/captured-only/device")
+            ])
         );
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         for (method, path) in [
@@ -1928,7 +1951,7 @@ mod tests {
     fn generates_read_exec_loop_for_cwd_without_absolute_candidates() {
         let mut analysis = TraceAnalysis::default();
         analysis
-            .cwd_grants
+            .policy_filesystem
             .policy_read_paths
             .insert(PathBuf::from("missing.so"));
         normalize_filesystem_grants(&mut analysis);
@@ -2174,12 +2197,15 @@ mod tests {
         for relative in ["state", "state/data"] {
             assert!(
                 analysis
-                    .cwd_grants
+                    .policy_filesystem
                     .policy_read_paths
                     .contains(Path::new(relative))
             );
         }
-        assert!(analysis.absolute_grants.policy_read_paths.is_empty());
+        assert_eq!(
+            analysis.policy_filesystem.policy_read_paths,
+            BTreeSet::from([PathBuf::from("state"), PathBuf::from("state/data")])
+        );
     }
 
     #[test]
@@ -2210,10 +2236,15 @@ mod tests {
         normalize_filesystem_grants(&mut trace_analysis);
 
         assert_eq!(
-            trace_analysis.absolute_grants.policy_read_write_paths,
+            trace_analysis.policy_filesystem.policy_read_write_paths,
             BTreeSet::from([PathBuf::from("/var/lib/openvmm/state")])
         );
-        assert!(trace_analysis.absolute_grants.policy_read_paths.is_empty());
+        assert!(
+            trace_analysis
+                .policy_filesystem
+                .policy_read_paths
+                .is_empty()
+        );
         assert_eq!(
             trace_analysis.observed_filesystem_paths,
             BTreeSet::from([
@@ -2244,7 +2275,7 @@ mod tests {
             }),
         ]);
         assert_eq!(
-            analysis.absolute_grants.policy_read_paths,
+            analysis.policy_filesystem.policy_read_paths,
             BTreeSet::from([
                 PathBuf::from("/etc/hosts"),
                 PathBuf::from("/etc/hostname"),
@@ -2445,7 +2476,7 @@ mod tests {
         );
         assert!(
             trace_analysis
-                .absolute_grants
+                .policy_filesystem
                 .policy_read_write_paths
                 .contains(Path::new("/var/lib/openvmm/state/../state/data"))
         );
@@ -2592,18 +2623,15 @@ mod tests {
             ])
         );
         assert_eq!(
-            trace_analysis.absolute_grants.policy_read_paths,
-            BTreeSet::from([PathBuf::from("/opt/libs/plugin.so"),])
-        );
-        assert_eq!(
-            trace_analysis.cwd_grants.policy_read_paths,
+            trace_analysis.policy_filesystem.policy_read_paths,
             BTreeSet::from([
+                PathBuf::from("/opt/libs/plugin.so"),
                 PathBuf::from("next/config/settings"),
                 PathBuf::from("glibc-hwcaps/x86-64-v2/libgcc_s.so.1"),
             ])
         );
         assert_eq!(
-            trace_analysis.absolute_grants.policy_read_write_paths,
+            trace_analysis.policy_filesystem.policy_read_write_paths,
             BTreeSet::from([])
         );
     }
@@ -2650,14 +2678,14 @@ mod tests {
             ])
         );
         assert_eq!(
-            trace_analysis.absolute_grants.policy_read_paths,
+            trace_analysis.policy_filesystem.policy_read_paths,
             BTreeSet::from([
                 PathBuf::from("/missing/libraries/libexample.so"),
                 PathBuf::from("/unknown/result/file"),
             ])
         );
         assert_eq!(
-            trace_analysis.absolute_grants.policy_read_write_paths,
+            trace_analysis.policy_filesystem.policy_read_write_paths,
             BTreeSet::from([
                 PathBuf::from("/denied/state/data"),
                 PathBuf::from("/existing/directory"),
@@ -2693,9 +2721,14 @@ mod tests {
         );
 
         normalize_filesystem_grants(&mut trace_analysis);
-        assert!(trace_analysis.absolute_grants.policy_read_paths.is_empty());
+        assert!(
+            trace_analysis
+                .policy_filesystem
+                .policy_read_paths
+                .is_empty()
+        );
         assert_eq!(
-            trace_analysis.absolute_grants.policy_read_write_paths,
+            trace_analysis.policy_filesystem.policy_read_write_paths,
             BTreeSet::from([PathBuf::from("/var/lib/openvmm/state")])
         );
     }
@@ -2743,7 +2776,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            trace_analysis.absolute_grants.policy_read_paths,
+            trace_analysis.policy_filesystem.policy_read_paths,
             BTreeSet::from([
                 PathBuf::from("/stale/base"),
                 PathBuf::from("/moved/base/file"),
@@ -2785,10 +2818,15 @@ mod tests {
                 "<NO_PATH_BASE; statx; dirfd: 8>, RO, SUCCESS".to_string(),
             ])
         );
-        assert!(trace_analysis.absolute_grants.policy_read_paths.is_empty());
         assert!(
             trace_analysis
-                .absolute_grants
+                .policy_filesystem
+                .policy_read_paths
+                .is_empty()
+        );
+        assert!(
+            trace_analysis
+                .policy_filesystem
                 .policy_read_write_paths
                 .is_empty()
         );
@@ -2836,7 +2874,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            trace_analysis.absolute_grants.policy_read_paths,
+            trace_analysis.policy_filesystem.policy_read_paths,
             BTreeSet::from([
                 PathBuf::from("/inherited/file"),
                 PathBuf::from("/work"),
@@ -2845,7 +2883,7 @@ mod tests {
         );
         assert!(
             trace_analysis
-                .absolute_grants
+                .policy_filesystem
                 .policy_read_write_paths
                 .is_empty()
         );
@@ -2935,7 +2973,7 @@ mod tests {
         }
         let mut analysis = analyze_events(&events);
         normalize_filesystem_grants(&mut analysis);
-        assert_eq!(analysis.absolute_grants.policy_device_paths.len(), 2);
+        assert_eq!(analysis.policy_filesystem.policy_device_paths.len(), 2);
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         assert!(has_generated_grant(
             &source,
@@ -3037,7 +3075,7 @@ mod tests {
             );
         }
         assert_eq!(
-            analysis.absolute_grants.policy_device_paths,
+            analysis.policy_filesystem.policy_device_paths,
             BTreeSet::from([
                 PathBuf::from("/devices/path-only"),
                 PathBuf::from("/devices/metadata-only"),
@@ -3048,7 +3086,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            analysis.absolute_grants.policy_read_paths,
+            analysis.policy_filesystem.policy_read_paths,
             BTreeSet::from([
                 PathBuf::from("/devices/unknown"),
                 PathBuf::from("/devices/null"),
@@ -3056,7 +3094,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            analysis.absolute_grants.policy_read_write_paths,
+            analysis.policy_filesystem.policy_read_write_paths,
             BTreeSet::from([PathBuf::from("/devices/failed")])
         );
     }
@@ -3078,14 +3116,19 @@ mod tests {
             }),
         ]);
         assert_eq!(
-            analysis.absolute_grants.policy_device_paths,
+            analysis.policy_filesystem.policy_device_paths,
             BTreeSet::from([
                 PathBuf::from("/devices/unreadable"),
                 PathBuf::from("/devices/relative"),
             ])
         );
-        assert!(analysis.absolute_grants.policy_read_paths.is_empty());
-        assert!(analysis.absolute_grants.policy_read_write_paths.is_empty());
+        assert!(analysis.policy_filesystem.policy_read_paths.is_empty());
+        assert!(
+            analysis
+                .policy_filesystem
+                .policy_read_write_paths
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3106,9 +3149,9 @@ mod tests {
             })
         });
         let analysis = analyze_events(&events);
-        assert!(analysis.absolute_grants.policy_device_paths.is_empty());
+        assert!(analysis.policy_filesystem.policy_device_paths.is_empty());
         assert_eq!(
-            analysis.absolute_grants.policy_read_write_paths,
+            analysis.policy_filesystem.policy_read_write_paths,
             BTreeSet::from([
                 PathBuf::from("/dev/captured-regular"),
                 PathBuf::from("/dev/captured-directory"),
@@ -3144,19 +3187,20 @@ mod tests {
         let mut analysis = analyze_events(&events);
         normalize_filesystem_grants(&mut analysis);
         assert_eq!(
-            analysis.absolute_grants.policy_device_paths,
+            analysis.policy_filesystem.policy_device_paths,
             BTreeSet::from([
                 PathBuf::from("/dev/vfio/vfio"),
                 PathBuf::from("/captured-only/disks/vda"),
+                PathBuf::from("alias"),
             ])
         );
-        assert!(analysis.cwd_grants.policy_read_paths.is_empty());
-        assert_eq!(
-            analysis.cwd_grants.policy_device_paths,
-            BTreeSet::from([PathBuf::from("alias")])
+        assert!(analysis.policy_filesystem.policy_read_paths.is_empty());
+        assert!(
+            analysis
+                .policy_filesystem
+                .policy_read_write_paths
+                .is_empty()
         );
-        assert!(analysis.absolute_grants.policy_read_paths.is_empty());
-        assert!(analysis.absolute_grants.policy_read_write_paths.is_empty());
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         assert!(has_generated_grant(&source, "device", "/dev/vfio/vfio"));
         assert!(has_generated_grant(
@@ -3249,7 +3293,7 @@ mod tests {
         let analysis = analyze_events(&events);
         assert_eq!(analysis.observed_filesystem_paths.len(), events.len());
         assert_eq!(
-            analysis.absolute_grants.policy_device_paths,
+            analysis.policy_filesystem.policy_device_paths,
             BTreeSet::from([
                 PathBuf::from("/dev/failed"),
                 PathBuf::from("/dev/unknown"),
@@ -3258,10 +3302,15 @@ mod tests {
                 PathBuf::from("/dev/malformed"),
             ])
         );
-        assert!(analysis.absolute_grants.policy_read_paths.is_empty());
-        assert!(analysis.absolute_grants.policy_read_write_paths.is_empty());
+        assert!(analysis.policy_filesystem.policy_read_paths.is_empty());
+        assert!(
+            analysis
+                .policy_filesystem
+                .policy_read_write_paths
+                .is_empty()
+        );
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
-        for path in &analysis.absolute_grants.policy_device_paths {
+        for path in &analysis.policy_filesystem.policy_device_paths {
             assert!(has_generated_grant(
                 &source,
                 "device",
@@ -3293,12 +3342,11 @@ mod tests {
         ]);
         normalize_filesystem_grants(&mut analysis);
         assert_eq!(
-            analysis.cwd_grants.policy_device_paths,
+            analysis.policy_filesystem.policy_device_paths,
             BTreeSet::from([PathBuf::from("sev"), PathBuf::from("vfio/vfio")])
         );
-        assert!(analysis.absolute_grants.policy_device_paths.is_empty());
         assert_eq!(
-            analysis.absolute_grants.policy_read_paths,
+            analysis.policy_filesystem.policy_read_paths,
             BTreeSet::from([PathBuf::from("/devices/unknown")])
         );
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
@@ -3435,10 +3483,9 @@ mod tests {
             }),
         ]);
         assert_eq!(
-            analysis.absolute_grants.policy_read_paths,
+            analysis.policy_filesystem.policy_read_paths,
             BTreeSet::from([PathBuf::from("/unrelated/libc.so.6")])
         );
-        assert!(analysis.cwd_grants.is_empty());
     }
 
     #[test]
@@ -3463,7 +3510,7 @@ mod tests {
         ]);
         assert!(
             analysis
-                .cwd_grants
+                .policy_filesystem
                 .policy_read_write_paths
                 .contains(Path::new("config/state"))
         );
@@ -3493,7 +3540,7 @@ mod tests {
                 let mut analysis = analyze_events(&events);
                 normalize_filesystem_grants(&mut analysis);
                 assert_eq!(
-                    analysis.absolute_grants.policy_read_write_paths,
+                    analysis.policy_filesystem.policy_read_write_paths,
                     BTreeSet::from([PathBuf::from(if parent_write {
                         "/data"
                     } else {
@@ -3501,7 +3548,7 @@ mod tests {
                     })])
                 );
                 assert_eq!(
-                    analysis.absolute_grants.policy_read_paths,
+                    analysis.policy_filesystem.policy_read_paths,
                     if parent_write {
                         BTreeSet::new()
                     } else {
