@@ -107,7 +107,7 @@ pub struct FilesystemGrants {
     pub policy_read_write_paths: BTreeSet<PathBuf>,
     /// Device-I/O paths.
     pub policy_device_paths: BTreeSet<PathBuf>,
-    file_execution: BTreeMap<PathBuf, bool>,
+    path_executability_map: BTreeMap<PathBuf, bool>,
     non_exec_paths: BTreeSet<PathBuf>,
 }
 
@@ -415,7 +415,7 @@ fn track_filesystem_access(
     let path_metadata = retval
         .filter(|retval| *retval >= 0)
         .and(event.get("path_metadata"));
-    let is_write = is_path_written(syscall, syscall_args);
+    let is_write = is_path_writable(syscall, syscall_args);
     let access = if is_write { "RW" } else { "RO" };
     let file_type = path_metadata.and_then(|path_metadata| path_metadata["type"].as_str());
     let is_exec = path_metadata.and_then(|path_metadata| path_metadata["is_exec"].as_bool());
@@ -568,7 +568,10 @@ fn track_filesystem_path(
                 && let Some(is_exec) = is_exec
             {
                 // Keep execution if any successful snapshot observed execute bits.
-                *grants.file_execution.entry(grant_path.clone()).or_default() |= is_exec;
+                *grants
+                    .path_executability_map
+                    .entry(grant_path.clone())
+                    .or_default() |= is_exec;
             }
 
             if is_write {
@@ -638,65 +641,15 @@ fn describe_unresolved_path(
     )
 }
 
-// Reduce redundant grants while keeping matching permissions for requested paths
-// and their inspected targets. The stages below share execution evidence, reduce
-// absolute and CWD-relative grants, then reconcile permissions between paired paths.
+// Apply multiple strategies to remove redundant filesystem grants and keep
+// permissions consistent between requested paths and their inspected targets.
 fn normalize_filesystem_grants(trace_analysis: &mut TraceAnalysis) {
-    // 1. Share positive executable-file observations before reducing grants.
-    // The requested path and inspected target describe the same accessed object,
-    // so an executable observation for either path applies to both. Doing this
-    // first lets minimize_filesystem_grants preserve executable exceptions beneath
-    // non-executable read grants.
-    // Example: requested /usr/bin/tool has no execution observation, but its
-    // inspected target /opt/tool/bin/tool is executable -> mark both executable.
-    //
-    // Repeat because pairs can form chains: A-B and B-C may require another
-    // pass before an executable observation for A reaches C.
-    loop {
-        // Read all pairs before applying updates, so every comparison in this
-        // pass uses the same state. grants_for selects the path's grant set.
-        let mut changes = Vec::new();
-        for (requested, accessed) in &trace_analysis.symlink_grants {
-            let requested_exec = grants_for(trace_analysis, requested)
-                .file_execution
-                .get(&requested.path)
-                .copied();
-            let accessed_exec = grants_for(trace_analysis, accessed)
-                .file_execution
-                .get(&accessed.path)
-                .copied();
-            // Some(true) is positive evidence. If only one path has it, mark
-            // both executable, replacing either missing or negative evidence
-            // for the other path. Two missing/negative observations add nothing.
-            if (requested_exec == Some(true) || accessed_exec == Some(true))
-                && requested_exec != accessed_exec
-            {
-                changes.push(requested.clone());
-                changes.push(accessed.clone());
-            }
-        }
-        // Stop once every pair agrees wherever positive evidence exists.
-        if changes.is_empty() {
-            break;
-        }
-        // Write the shared evidence into each path's own grant set.
-        for grant_path in changes {
-            let grants = if grant_path.is_cwd_relative {
-                &mut trace_analysis.cwd_grants
-            } else {
-                &mut trace_analysis.absolute_grants
-            };
-            grants.file_execution.insert(grant_path.path, true);
-        }
-    }
+    // 1. If either paired path was observed with execute bits, record that
+    // for both paths before minimizing their grants.
+    sync_exec_bits_between_path_aliases(trace_analysis);
 
     // 2. Reduce the absolute grants: remove grants covered by ancestors or
     // other permission classes, and preserve read versus read/execute exceptions.
-    // Examples:
-    // - Read /data + Read /data/config -> Read /data.
-    // - ReadWrite /data + Read /data/config -> ReadWrite /data.
-    // - Device /dev/kvm + ReadWrite /dev/kvm -> Device /dev/kvm.
-    // - Read /data + ReadExec /data/tool -> keep both permission groups.
     minimize_filesystem_grants(&mut trace_analysis.absolute_grants);
 
     // 3. Choose how to reduce grants relative to the worker's initial CWD.
@@ -752,12 +705,13 @@ fn normalize_filesystem_grants(trace_analysis: &mut TraceAnalysis) {
                 changes.push((accessed.clone(), access));
             }
         }
-        // All pairs now have matching effective access; normalization is done.
+        // All pairs now have matching effective access, no more changes;
+        // normalization is done.
         if changes.is_empty() {
             break;
         }
         // Apply the chosen class to both paths. Collecting changes first also
-        // lets connected pairs propagate their requirements over later passes.
+        // lets connected pairs propagate their requirements over later passes.s
         for (grant_path, access) in changes {
             let grants = if grant_path.is_cwd_relative {
                 &mut trace_analysis.cwd_grants
@@ -797,6 +751,55 @@ fn normalize_filesystem_grants(trace_analysis: &mut TraceAnalysis) {
     }
 }
 
+// If either paired path was observed with execute bits, record that
+// for both paths before minimizing their grants.
+// The requested path and inspected target describe the same accessed object,
+// so an executable observation for either path applies to both. Doing this
+// first lets minimize_filesystem_grants preserve executable exceptions beneath
+// non-executable read grants.
+// Example: requested /usr/bin/tool has no execution observation, but its
+// inspected target /opt/tool/bin/tool is executable -> mark both executable.
+//
+// Repeat because pairs can form chains: A-B and B-C may require another
+// pass before an executable observation for A reaches C.
+fn sync_exec_bits_between_path_aliases(trace_analysis: &mut TraceAnalysis) {
+    loop {
+        let mut changes = Vec::new();
+        for (requested, accessed) in &trace_analysis.symlink_grants {
+            let requested_exec = grants_for(trace_analysis, requested)
+                .path_executability_map
+                .get(&requested.path)
+                .copied();
+            let accessed_exec = grants_for(trace_analysis, accessed)
+                .path_executability_map
+                .get(&accessed.path)
+                .copied();
+
+            if (requested_exec == Some(true) || accessed_exec == Some(true))
+                && requested_exec != accessed_exec
+            {
+                changes.push(requested.clone());
+                changes.push(accessed.clone());
+            }
+        }
+
+        if changes.is_empty() {
+            break;
+        }
+
+        // Record executable status for each paired path, so
+        // grant reduction uses the same status for both.
+        for grant_path in changes {
+            let grants = if grant_path.is_cwd_relative {
+                &mut trace_analysis.cwd_grants
+            } else {
+                &mut trace_analysis.absolute_grants
+            };
+            grants.path_executability_map.insert(grant_path.path, true);
+        }
+    }
+}
+
 fn grants_for<'a>(
     trace_analysis: &'a TraceAnalysis,
     grant_path: &GrantPath,
@@ -813,20 +816,24 @@ fn grant_access(grants: &FilesystemGrants, path: &Path) -> GrantAccess {
         GrantAccess::Device
     } else if is_covered(path, &grants.policy_read_write_paths) {
         GrantAccess::ReadWrite
-    } else if is_read_executable(grants, path) {
+    } else if is_path_executable(grants, path) {
         GrantAccess::ReadExec
     } else {
         GrantAccess::Read
     }
 }
 
-// Reduce one absolute or CWD-relative grant set: restrict execution on read grants,
-// remove grants covered by other permission classes, and collapse descendants
-// covered by ancestors while preserving read versus read/execute exceptions.
+// Reduce the absolute grants: remove grants covered by ancestors or
+// other permission classes, and preserve read versus read/execute exceptions.
+// Examples:
+// - Read /data + Read /data/config -> Read /data.
+// - ReadWrite /data + Read /data/config -> ReadWrite /data.
+// - Device /dev/kvm + ReadWrite /dev/kvm -> Device /dev/kvm.
+// - Read /data + ReadExec /data/tool -> keep both permission groups.
 fn minimize_filesystem_grants(grants: &mut FilesystemGrants) {
     // Collect files observed without execute permission.
     let non_executable_paths = grants
-        .file_execution
+        .path_executability_map
         .iter()
         .filter(|(_, executable)| !**executable)
         .map(|(path, _)| path);
@@ -869,7 +876,7 @@ fn minimize_filesystem_grants(grants: &mut FilesystemGrants) {
         .policy_read_paths
         .iter()
         .cloned()
-        .partition(|path| is_read_executable(grants, path));
+        .partition(|path| is_path_executable(grants, path));
 
     // Within each permission group, remove descendants covered by an ancestor.
     // Example: RO /data + RO /data/config -> RO /data.
@@ -888,7 +895,7 @@ fn normalize_path(path: &Path) -> PathBuf {
 
 // Identify write access from open/openat's access mode and creation flags, or from
 // directory creation, removal, and rename operations.
-fn is_path_written(syscall: &str, syscall_args: [u64; 6]) -> bool {
+fn is_path_writable(syscall: &str, syscall_args: [u64; 6]) -> bool {
     match syscall {
         "open" | "openat" => {
             let flags = syscall_args[if syscall == "open" { 1 } else { 2 }];
@@ -901,6 +908,24 @@ fn is_path_written(syscall: &str, syscall_args: [u64; 6]) -> bool {
 
         _ => false,
     }
+}
+
+// Determine whether a read grant permits execution using captured file modes
+// and non-executable path restrictions.
+fn is_path_executable(grants: &FilesystemGrants, path: &Path) -> bool {
+    if path.starts_with("/sys") || grants.non_exec_paths.contains(path) {
+        return false;
+    }
+    grants
+        .path_executability_map
+        .get(path)
+        .copied()
+        .unwrap_or_else(|| {
+            !grants
+                .non_exec_paths
+                .iter()
+                .any(|parent| path.starts_with(parent))
+        })
 }
 
 // Track socket activity and endpoints to infer the required network access.
@@ -1062,20 +1087,6 @@ fn widen_network_fd(fd: i64, scope: sandbox::Network, trace_analysis: &mut Trace
     trace_analysis.policy_network = trace_analysis.policy_network.max(scope);
 }
 
-// Determine whether a read grant permits execution using captured file modes
-// and non-executable path restrictions.
-fn is_read_executable(grants: &FilesystemGrants, path: &Path) -> bool {
-    if path.starts_with("/sys") || grants.non_exec_paths.contains(path) {
-        return false;
-    }
-    grants.file_execution.get(path).copied().unwrap_or_else(|| {
-        !grants
-            .non_exec_paths
-            .iter()
-            .any(|parent| path.starts_with(parent))
-    })
-}
-
 // Remove paths already covered by an ancestor with the same permissions.
 // 1. Start with an empty collapsed_paths set.
 // 2. Iterate paths in BTreeSet order, which visits ancestors before their descendants.
@@ -1232,7 +1243,7 @@ fn render_filesystem_grants(source: &mut String, trace_analysis: &TraceAnalysis)
     let mut groups: BTreeMap<&str, Vec<&Path>> = BTreeMap::new();
     let grants = &trace_analysis.absolute_grants;
     for path in &grants.policy_read_paths {
-        let method = if !is_read_executable(grants, path)
+        let method = if !is_path_executable(grants, path)
             || grants
                 .policy_device_paths
                 .iter()
@@ -1257,7 +1268,7 @@ fn render_filesystem_grants(source: &mut String, trace_analysis: &TraceAnalysis)
     let cwd_grants = &trace_analysis.cwd_grants;
     for path in &cwd_grants.policy_read_paths {
         if path != Path::new(".") {
-            let method = if is_read_executable(cwd_grants, path) {
+            let method = if is_path_executable(cwd_grants, path) {
                 "read_exec"
             } else {
                 "read"
@@ -1283,7 +1294,7 @@ fn render_filesystem_grants(source: &mut String, trace_analysis: &TraceAnalysis)
         let paths = groups.get(method).map(Vec::as_slice).unwrap_or_default();
         let include_cwd = cwd_grants.policy_read_paths.contains(Path::new("."))
             && method
-                == if is_read_executable(cwd_grants, Path::new(".")) {
+                == if is_path_executable(cwd_grants, Path::new(".")) {
                     "read_exec"
                 } else {
                     "read"
