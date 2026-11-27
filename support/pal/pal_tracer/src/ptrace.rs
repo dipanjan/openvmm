@@ -28,10 +28,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitStatus;
-use std::time::Instant;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 const MAX_STRING_LEN: usize = 16 * 1024;
 const TRACE_BUFFER_CAPACITY: usize = 256 * 1024;
@@ -66,7 +64,7 @@ union PtraceSyscallInfoData {
 #[derive(Clone, Copy)]
 struct PtraceSyscallInfoEntry {
     nr: u64,
-    args: [u64; 6],
+    syscall_args: [u64; 6],
 }
 
 #[repr(C)]
@@ -80,7 +78,7 @@ struct PtraceSyscallInfoExit {
 #[derive(Clone, Copy)]
 struct PtraceSyscallInfoSeccomp {
     nr: u64,
-    args: [u64; 6],
+    syscall_args: [u64; 6],
     ret_data: u32,
 }
 
@@ -177,11 +175,9 @@ impl TracedChild {
 struct PendingSyscall {
     sys_nr: u64,
     name: String,
-    args: [u64; 6],
-    started: Instant,
+    syscall_args: [u64; 6],
     decoded_args: Value,
     path_metadata: Option<Value>,
-    path2_metadata: Option<Value>,
 }
 
 // Runs the tracing loop for one child process tree: attaches before exec,
@@ -216,10 +212,10 @@ fn trace_process(
         )?;
 
         // Attachment succeeded; the cleanup scope ends here.
-        Ok((trace_path, output))
+        Ok(output)
     })();
 
-    let (trace_path, mut output) = match initialization {
+    let mut output = match initialization {
         Ok(initialized) => initialized,
         Err(error) => {
             if let Err(cleanup_error) = reap_child_on_trace_failure(child_pid, child_reaped) {
@@ -244,7 +240,6 @@ fn trace_process(
         json!({
             "event": "trace_started",
             "pid": child_pid,
-            "trace_file": trace_path,
             "cwd": initial_cwd,
         }),
     )?;
@@ -450,24 +445,17 @@ fn handle_seccomp_stop(
         })?;
     // Decode pointer arguments while the task is stopped at entry. The child
     // may change or unmap the referenced memory before the syscall returns.
-    let started = Instant::now();
-    let decoded_args = decode_args(tid, sys_nr, entry.args);
-    // Unlink and rename can remove the source before the exit stop.
-    let destructive = sys_nr == libc::SYS_unlinkat as u64 || sys_nr == libc::SYS_renameat2 as u64;
-    let path_metadata = destructive
-        .then(|| snapshot_path_metadata(tid, sys_nr, entry.args, &decoded_args, false))
-        .flatten();
-    let path2_metadata = (sys_nr == libc::SYS_renameat2 as u64)
-        .then(|| snapshot_path_metadata(tid, sys_nr, entry.args, &decoded_args, true))
+    let decoded_args = decode_args(tid, sys_nr, entry.syscall_args);
+    // Unlink can remove the pathname before the exit stop.
+    let path_metadata = (sys_nr == libc::SYS_unlinkat as u64)
+        .then(|| snapshot_path_metadata(tid, sys_nr, entry.syscall_args, &decoded_args))
         .flatten();
     *pending = Some(PendingSyscall {
         sys_nr,
         name: name.clone(),
-        args: entry.args,
-        started,
+        syscall_args: entry.syscall_args,
         decoded_args,
         path_metadata,
-        path2_metadata,
     });
     Ok(())
 }
@@ -503,118 +491,96 @@ fn handle_syscall_exit(
         .take()
         .ok_or_else(|| io::Error::other("syscall exit stop has no pending seccomp event"))?;
     let opens_file = is_open_syscall(entry.sys_nr) || entry.sys_nr == libc::SYS_openat as u64;
-    let opened_file = (opens_file && exit.is_error == 0 && exit.sval >= 0).then(|| {
-        opened_file_metadata(tid, exit.sval).unwrap_or_else(|_| json!({"file_type": "unknown"}))
-    });
     let success = exit.is_error == 0 && exit.sval >= 0;
     let path_metadata = success
         .then(|| {
-            if entry.sys_nr == libc::SYS_statx as u64 || entry.sys_nr == libc::SYS_newfstatat as u64
-            {
-                Some(
-                    stat_file_metadata(tid, entry.sys_nr, entry.args)
-                        .unwrap_or_else(|_| json!({"file_type": "unknown"})),
-                )
-            } else if opens_file {
-                None
+            if opens_file {
+                Some(populate_path_metadata(
+                    Path::new(&format!("/proc/{tid}/fd/{}", exit.sval)),
+                    true,
+                ))
             } else {
                 entry.path_metadata.or_else(|| {
                     snapshot_path_metadata(
                         tid,
                         entry.sys_nr,
-                        entry.args,
+                        entry.syscall_args,
                         &entry.decoded_args,
-                        false,
                     )
                 })
             }
         })
         .flatten();
-    let path2_metadata = success.then_some(entry.path2_metadata).flatten();
     write_event(
         output,
         json!({
             "event": "syscall",
-            "timestamp_ns": unix_timestamp_ns(),
             "pid": root_pid,
             "tid": tid,
             "syscall": entry.name,
             "sys_nr": entry.sys_nr,
-            "args": entry.args,
+            "args": entry.syscall_args,
             "decoded_args": entry.decoded_args,
-            "opened_file": opened_file,
             "path_metadata": path_metadata,
-            "path2_metadata": path2_metadata,
             "result": exit.sval,
             "errno": (exit.is_error != 0).then(|| -exit.sval),
-            "duration_ns": entry.started.elapsed().as_nanos(),
         }),
     )?;
     Ok(())
 }
 
-fn opened_file_metadata(tid: i32, fd: i64) -> io::Result<Value> {
-    // O_PATH pins the object without reopening the device for I/O. Other
-    // threads can still close/reuse the tracee's fd before this snapshot.
-    let file = fs_err::OpenOptions::new()
+fn populate_path_metadata(source: &Path, follow_symlinks: bool) -> Value {
+    let mut snapshot = json!({"type": "unknown", "is_exec": null, "path": null});
+    let Ok(file) = fs_err::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
-        .open(format!("/proc/{tid}/fd/{fd}"))?;
-    let metadata = file.metadata()?;
-    let mut snapshot = file_metadata(
-        metadata.mode(),
-        libc::major(metadata.rdev()),
-        libc::minor(metadata.rdev()),
-    );
+        .custom_flags(
+            libc::O_PATH | libc::O_CLOEXEC | if follow_symlinks { 0 } else { libc::O_NOFOLLOW },
+        )
+        .open(source)
+    else {
+        return snapshot;
+    };
+    if let Ok(metadata) = file.metadata() {
+        let mode = metadata.mode();
+        snapshot["type"] = json!(match mode & libc::S_IFMT {
+            libc::S_IFREG => "regular_file",
+            libc::S_IFDIR => "directory",
+            libc::S_IFCHR => "character_device",
+            libc::S_IFBLK => "block_device",
+            libc::S_IFIFO => "fifo",
+            libc::S_IFSOCK => "socket",
+            libc::S_IFLNK => "symlink",
+            _ => "other",
+        });
+        snapshot["is_exec"] = json!(mode & 0o111 != 0);
+    }
     snapshot["path"] = json!(
         fs_err::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
             .ok()
             .and_then(|path| path.into_os_string().into_string().ok())
     );
-    Ok(snapshot)
-}
-
-fn file_metadata(mode: libc::mode_t, device_major: u32, device_minor: u32) -> Value {
-    let file_type = match mode & libc::S_IFMT {
-        libc::S_IFREG => "regular_file",
-        libc::S_IFDIR => "directory",
-        libc::S_IFCHR => "character_device",
-        libc::S_IFBLK => "block_device",
-        libc::S_IFIFO => "fifo",
-        libc::S_IFSOCK => "socket",
-        libc::S_IFLNK => "symlink",
-        _ => "other",
-    };
-    let is_device = matches!(file_type, "character_device" | "block_device");
-    json!({
-        "file_type": file_type,
-        "mode": mode,
-        "executable": mode & 0o111 != 0,
-        "device_major": is_device.then_some(device_major),
-        "device_minor": is_device.then_some(device_minor),
-    })
+    snapshot
 }
 
 fn snapshot_path_metadata(
     tid: i32,
     sys_nr: u64,
-    args: [u64; 6],
+    syscall_args: [u64; 6],
     decoded: &Value,
-    second_path: bool,
 ) -> Option<Value> {
-    let path = decoded[if second_path { "path2" } else { "path" }].as_str()?;
+    let path = decoded["path"].as_str()?;
     let dirfd = if is_open_syscall(sys_nr) {
         libc::AT_FDCWD
     } else {
-        args[if second_path { 2 } else { 0 }] as libc::c_int
+        syscall_args[0] as libc::c_int
     };
     if path.is_empty() && dirfd != libc::AT_FDCWD {
-        return Some(
-            opened_file_metadata(tid, dirfd.into())
-                .unwrap_or_else(|_| json!({"file_type": "unknown"})),
-        );
+        return Some(populate_path_metadata(
+            Path::new(&format!("/proc/{tid}/fd/{dirfd}")),
+            true,
+        ));
     }
-    let source = if Path::new(path).is_absolute() {
+    let source: PathBuf = if Path::new(path).is_absolute() {
         Path::new(&format!("/proc/{tid}/root")).join(path.trim_start_matches('/'))
     } else {
         let base = if dirfd == libc::AT_FDCWD {
@@ -627,80 +593,11 @@ fn snapshot_path_metadata(
     let nofollow = !path.is_empty()
         && (sys_nr == libc::SYS_readlinkat as u64
             || sys_nr == libc::SYS_unlinkat as u64
-            || sys_nr == libc::SYS_renameat2 as u64
-            || (sys_nr == libc::SYS_faccessat2 as u64
-                && args[3] & libc::AT_SYMLINK_NOFOLLOW as u64 != 0));
-    let snapshot = || -> io::Result<Value> {
-        let file = fs_err::OpenOptions::new()
-            .read(true)
-            .custom_flags(
-                libc::O_PATH | libc::O_CLOEXEC | if nofollow { libc::O_NOFOLLOW } else { 0 },
-            )
-            .open(source)?;
-        let metadata = file.metadata()?;
-        Ok(file_metadata(
-            metadata.mode(),
-            libc::major(metadata.rdev()),
-            libc::minor(metadata.rdev()),
-        ))
-    };
-    Some(snapshot().unwrap_or_else(|_| json!({"file_type": "unknown"})))
-}
-
-fn stat_file_metadata(tid: i32, sys_nr: u64, args: [u64; 6]) -> io::Result<Value> {
-    let metadata = if sys_nr == libc::SYS_statx as u64 {
-        let bytes = read_process_memory(tid, args[4], 0x88)?;
-        parse_statx_metadata(&bytes)
-    } else {
-        let bytes = read_process_memory(tid, args[2], size_of::<libc::stat>())?;
-        parse_stat_metadata(&bytes)
-    };
-    metadata.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unavailable file type in stat result",
-        )
-    })
-}
-
-fn parse_statx_metadata(bytes: &[u8]) -> Option<Value> {
-    // Fixed Linux UAPI layout, including on musl:
-    // https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/stat.h
-    let mask = u32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
-    if mask & 1 == 0 {
-        return None;
-    }
-    let mode = u16::from_ne_bytes(bytes.get(0x1c..0x1e)?.try_into().ok()?);
-    let major = u32::from_ne_bytes(bytes.get(0x80..0x84)?.try_into().ok()?);
-    let minor = u32::from_ne_bytes(bytes.get(0x84..0x88)?.try_into().ok()?);
-    let mut snapshot = file_metadata(mode.into(), major, minor);
-    if mask & 2 == 0 {
-        snapshot["mode"] = Value::Null;
-        snapshot["executable"] = Value::Null;
-    }
-    Some(snapshot)
-}
-
-fn parse_stat_metadata(bytes: &[u8]) -> Option<Value> {
-    let mode_offset = std::mem::offset_of!(libc::stat, st_mode);
-    let device_offset = std::mem::offset_of!(libc::stat, st_rdev);
-    let mode = libc::mode_t::from_ne_bytes(
-        bytes
-            .get(mode_offset..mode_offset + size_of::<libc::mode_t>())?
-            .try_into()
-            .ok()?,
-    );
-    let device = libc::dev_t::from_ne_bytes(
-        bytes
-            .get(device_offset..device_offset + size_of::<libc::dev_t>())?
-            .try_into()
-            .ok()?,
-    );
-    Some(file_metadata(
-        mode,
-        libc::major(device),
-        libc::minor(device),
-    ))
+            || ((sys_nr == libc::SYS_faccessat2 as u64 || sys_nr == libc::SYS_newfstatat as u64)
+                && syscall_args[3] & libc::AT_SYMLINK_NOFOLLOW as u64 != 0)
+            || (sys_nr == libc::SYS_statx as u64
+                && syscall_args[2] & libc::AT_SYMLINK_NOFOLLOW as u64 != 0));
+    Some(populate_path_metadata(&source, !nofollow))
 }
 
 fn is_open_syscall(sys_nr: u64) -> bool {
@@ -710,25 +607,12 @@ fn is_open_syscall(sys_nr: u64) -> bool {
 // Converts policy-relevant pointer arguments into stable trace data. Keeping
 // this decoding in the tracer lets the profile builder operate entirely on
 // JSON without reading child memory.
-fn decode_args(tid: i32, sys_nr: u64, args: [u64; 6]) -> Value {
+fn decode_args(tid: i32, sys_nr: u64, syscall_args: [u64; 6]) -> Value {
     // Raw register arguments are always emitted. Decode only data needed for
     // filesystem and network policy generation; unreadable tracee memory is
     // represented by a null decoded value rather than aborting collection.
-    if sys_nr == libc::SYS_renameat2 as u64 {
-        let path = read_c_string(tid, args[1]).ok();
-        let path2 = read_c_string(tid, args[3]).ok();
-        return json!({
-            "path_base": path_base(tid, args[0], path.as_deref(), false),
-            "path2_base": path_base(tid, args[2], path2.as_deref(), false),
-            "path_origin": path_origin(args[0], path.as_deref()),
-            "path2_origin": path_origin(args[2], path2.as_deref()),
-            "path": path,
-            "path2": path2,
-        });
-    }
-
     let (path_address, dirfd) = if is_open_syscall(sys_nr) {
-        (Some(args[0]), libc::AT_FDCWD as i64 as u64)
+        (Some(syscall_args[0]), libc::AT_FDCWD as i64 as u64)
     } else if sys_nr == libc::SYS_openat as u64
         || sys_nr == libc::SYS_newfstatat as u64
         || sys_nr == libc::SYS_statx as u64
@@ -738,31 +622,30 @@ fn decode_args(tid: i32, sys_nr: u64, args: [u64; 6]) -> Value {
         || sys_nr == libc::SYS_mkdirat as u64
         || sys_nr == libc::SYS_unlinkat as u64
     {
-        (Some(args[1]), args[0])
+        (Some(syscall_args[1]), syscall_args[0])
     } else {
-        (None, args[0])
+        (None, syscall_args[0])
     };
 
     if let Some(path) = path_address.and_then(|address| read_c_string(tid, address).ok()) {
         let uses_descriptor =
             if sys_nr == libc::SYS_newfstatat as u64 || sys_nr == libc::SYS_faccessat2 as u64 {
-                args[3] & libc::AT_EMPTY_PATH as u64 != 0
+                syscall_args[3] & libc::AT_EMPTY_PATH as u64 != 0
             } else if sys_nr == libc::SYS_statx as u64 {
-                args[2] & libc::AT_EMPTY_PATH as u64 != 0
+                syscall_args[2] & libc::AT_EMPTY_PATH as u64 != 0
             } else {
                 sys_nr == libc::SYS_readlinkat as u64
             };
         return json!({
             "path_base": path_base(tid, dirfd, Some(&path), uses_descriptor),
-            "path_origin": path_origin(dirfd, Some(&path)),
             "path": path,
         });
     }
 
     let socket_address = if sys_nr == libc::SYS_bind as u64 || sys_nr == libc::SYS_connect as u64 {
-        Some((args[1], args[2]))
+        Some((syscall_args[1], syscall_args[2]))
     } else if sys_nr == libc::SYS_sendto as u64 {
-        Some((args[4], args[5]))
+        Some((syscall_args[4], syscall_args[5]))
     } else {
         None
     };
@@ -771,19 +654,6 @@ fn decode_args(tid: i32, sys_nr: u64, args: [u64; 6]) -> Value {
     }
 
     Value::Null
-}
-
-fn path_origin(dirfd: u64, path: Option<&str>) -> Option<&'static str> {
-    let path = Path::new(path?);
-    Some(if path.as_os_str().is_empty() {
-        "empty"
-    } else if path.is_absolute() {
-        "absolute"
-    } else if dirfd as libc::c_int == libc::AT_FDCWD {
-        "cwd_relative"
-    } else {
-        "dirfd_relative"
-    })
 }
 
 // Capture the directory for a relative pathname, or the descriptor's object
@@ -978,13 +848,6 @@ fn write_event(output: &mut BufWriter<File>, event: Value) -> io::Result<()> {
     output.write_all(b"\n")
 }
 
-fn unix_timestamp_ns() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-}
-
 fn sanitize_name(name: &str) -> String {
     name.chars()
         .map(|character| {
@@ -1019,11 +882,11 @@ mod tests {
         assert_eq!(offset_of!(PtraceSyscallInfo, stack_pointer), 16);
         assert_eq!(offset_of!(PtraceSyscallInfo, u), 24);
         assert_eq!(offset_of!(PtraceSyscallInfo, u.entry.nr), 24);
-        assert_eq!(offset_of!(PtraceSyscallInfo, u.entry.args), 32);
+        assert_eq!(offset_of!(PtraceSyscallInfo, u.entry.syscall_args), 32);
         assert_eq!(offset_of!(PtraceSyscallInfo, u.exit.sval), 24);
         assert_eq!(offset_of!(PtraceSyscallInfo, u.exit.is_error), 32);
         assert_eq!(offset_of!(PtraceSyscallInfo, u.seccomp.nr), 24);
-        assert_eq!(offset_of!(PtraceSyscallInfo, u.seccomp.args), 32);
+        assert_eq!(offset_of!(PtraceSyscallInfo, u.seccomp.syscall_args), 32);
         assert_eq!(offset_of!(PtraceSyscallInfo, u.seccomp.ret_data), 80);
     }
 
@@ -1061,11 +924,17 @@ mod tests {
         assert_field_offset!(stack_pointer);
         assert_field_offset!(u);
         assert_field_offset!(u.entry.nr);
-        assert_field_offset!(u.entry.args);
+        assert_eq!(
+            offset_of!(PtraceSyscallInfo, u.entry.syscall_args),
+            offset_of!(libc::ptrace_syscall_info, u.entry.args),
+        );
         assert_field_offset!(u.exit.sval);
         assert_field_offset!(u.exit.is_error);
         assert_field_offset!(u.seccomp.nr);
-        assert_field_offset!(u.seccomp.args);
+        assert_eq!(
+            offset_of!(PtraceSyscallInfo, u.seccomp.syscall_args),
+            offset_of!(libc::ptrace_syscall_info, u.seccomp.args),
+        );
         assert_field_offset!(u.seccomp.ret_data);
     }
 
@@ -1122,13 +991,8 @@ mod tests {
             assert_eq!(decoded["path"], path.to_str().unwrap());
             if path == c"relative/data" {
                 assert_eq!(decoded["path_base"], cwd.to_str().unwrap());
-                assert_eq!(decoded["path_origin"], "cwd_relative");
             } else {
                 assert!(decoded["path_base"].is_null());
-                assert_eq!(
-                    decoded["path_origin"],
-                    if path == c"" { "empty" } else { "absolute" }
-                );
             }
             assert!(decoded.get("path_target").is_none());
         }
@@ -1156,13 +1020,9 @@ mod tests {
             );
             assert_eq!(decoded["path"], path.to_str().unwrap());
             assert_eq!(decoded["path_base"], expected.to_str().unwrap());
-            assert_eq!(
-                decoded["path_origin"],
-                if dirfd as libc::c_int == libc::AT_FDCWD {
-                    "cwd_relative"
-                } else {
-                    "dirfd_relative"
-                }
+            let serialized = serde_json::to_string(&decoded).unwrap();
+            assert!(
+                serialized.find("\"path_base\":").unwrap() < serialized.find("\"path\":").unwrap()
             );
         }
 
@@ -1179,44 +1039,6 @@ mod tests {
             assert_eq!(decoded["path"], path.to_str().unwrap());
             assert!(decoded["path_base"].is_null());
         }
-    }
-
-    #[test]
-    fn decodes_both_rename_path_bases() {
-        let source = tempfile::tempdir().unwrap();
-        let destination = tempfile::tempdir().unwrap();
-        let source_fd = File::open(source.path()).unwrap();
-        let destination_fd = File::open(destination.path()).unwrap();
-        let decoded = decode_args(
-            std::process::id() as i32,
-            libc::SYS_renameat2 as u64,
-            [
-                source_fd.as_raw_fd() as u64,
-                c"old".as_ptr() as u64,
-                destination_fd.as_raw_fd() as u64,
-                c"new".as_ptr() as u64,
-                0,
-                0,
-            ],
-        );
-        assert_eq!(decoded["path"], "old");
-        assert_eq!(decoded["path2"], "new");
-        assert_eq!(decoded["path_origin"], "dirfd_relative");
-        assert_eq!(decoded["path2_origin"], "dirfd_relative");
-        assert_eq!(
-            decoded["path_base"],
-            fs_err::canonicalize(source.path())
-                .unwrap()
-                .to_str()
-                .unwrap()
-        );
-        assert_eq!(
-            decoded["path2_base"],
-            fs_err::canonicalize(destination.path())
-                .unwrap()
-                .to_str()
-                .unwrap()
-        );
     }
 
     #[test]
@@ -1241,11 +1063,11 @@ mod tests {
                 (libc::SYS_faccessat2, Some(3)),
                 (libc::SYS_readlinkat, None),
             ] {
-                let mut args = [dirfd, c"".as_ptr() as u64, 0, 0, 0, 0];
+                let mut syscall_args = [dirfd, c"".as_ptr() as u64, 0, 0, 0, 0];
                 if let Some(index) = flags_index {
-                    args[index] = libc::AT_EMPTY_PATH as u64;
+                    syscall_args[index] = libc::AT_EMPTY_PATH as u64;
                 }
-                let decoded = decode_args(tid, sys_nr as u64, args);
+                let decoded = decode_args(tid, sys_nr as u64, syscall_args);
                 assert_eq!(decoded["path"], "");
                 assert_eq!(decoded["path_base"], expected.to_str().unwrap());
                 assert!(decoded.get("path_target").is_none());
@@ -1341,33 +1163,17 @@ mod tests {
     }
 
     #[test]
-    fn snapshots_opened_objects_through_descriptors() {
+    fn populates_metadata_through_descriptors() {
         let dir = tempfile::tempdir().unwrap();
         let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         let directory = File::open(dir.path()).unwrap();
-        let alias = dir.path().join("device-alias");
-        std::os::unix::fs::symlink("/dev/null", &alias).unwrap();
-        let device = fs_err::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH)
-            .open(&alias)
-            .unwrap();
-        let tid = std::process::id() as i32;
-
+        let tid = std::process::id();
         for (fd, expected_type, expected_path) in [
             (file.as_raw_fd(), "regular_file", file.path()),
             (directory.as_raw_fd(), "directory", dir.path()),
-            (
-                device.as_raw_fd(),
-                "character_device",
-                Path::new("/dev/null"),
-            ),
         ] {
-            let snapshot = opened_file_metadata(tid, fd as i64).unwrap();
-            assert_eq!(snapshot["file_type"], expected_type);
-            let mode = fs_err::metadata(expected_path).unwrap().mode();
-            assert_eq!(snapshot["mode"], mode);
-            assert_eq!(snapshot["executable"], mode & 0o111 != 0);
+            let snapshot = populate_path_metadata(Path::new(&format!("/proc/{tid}/fd/{fd}")), true);
+            assert_eq!(snapshot["type"], expected_type);
             assert_eq!(
                 snapshot["path"],
                 fs_err::canonicalize(expected_path)
@@ -1375,89 +1181,36 @@ mod tests {
                     .to_str()
                     .unwrap()
             );
-            if expected_type == "character_device" {
-                let metadata = device.metadata().unwrap();
-                assert_eq!(snapshot["device_major"], libc::major(metadata.rdev()));
-                assert_eq!(snapshot["device_minor"], libc::minor(metadata.rdev()));
-            } else {
-                assert!(snapshot["device_major"].is_null());
-                assert!(snapshot["device_minor"].is_null());
-            }
+            assert_eq!(snapshot.as_object().unwrap().len(), 3);
         }
-
         for mode in [0o644, 0o100, 0o010, 0o001] {
             file.as_file()
                 .set_permissions(std::fs::Permissions::from_mode(mode))
                 .unwrap();
-            let snapshot = opened_file_metadata(tid, file.as_raw_fd() as i64).unwrap();
-            assert_eq!(snapshot["mode"], libc::S_IFREG | mode);
-            assert_eq!(snapshot["executable"], mode & 0o111 != 0);
+            let snapshot = populate_path_metadata(
+                Path::new(&format!("/proc/{tid}/fd/{}", file.as_raw_fd())),
+                true,
+            );
+            assert_eq!(snapshot["is_exec"], mode & 0o111 != 0);
         }
         let original = fs_err::canonicalize(file.path()).unwrap();
         fs_err::remove_file(file.path()).unwrap();
-        let snapshot = opened_file_metadata(tid, file.as_raw_fd() as i64).unwrap();
-        assert_eq!(snapshot["file_type"], "regular_file");
+        let snapshot = populate_path_metadata(
+            Path::new(&format!("/proc/{tid}/fd/{}", file.as_raw_fd())),
+            true,
+        );
         assert_eq!(
             snapshot["path"],
             format!("{} (deleted)", original.display())
         );
-        assert!(opened_file_metadata(tid, -1).is_err());
-        assert!(opened_file_metadata(tid, i64::MAX).is_err());
+        assert_eq!(
+            populate_path_metadata(Path::new("/proc/self/fd/-1"), true),
+            json!({"type": "unknown", "is_exec": null, "path": null})
+        );
     }
 
     #[test]
-    fn decodes_stat_result_types_and_device_numbers() {
-        for (kind, expected) in [
-            (libc::S_IFCHR, "character_device"),
-            (libc::S_IFBLK, "block_device"),
-            (libc::S_IFREG, "regular_file"),
-            (libc::S_IFDIR, "directory"),
-            (libc::S_IFLNK, "symlink"),
-        ] {
-            let mode = kind | 0o751;
-            let mut statx = vec![0u8; 0x88];
-            statx[..4].copy_from_slice(&3u32.to_ne_bytes());
-            statx[0x1c..0x1e].copy_from_slice(&(mode as u16).to_ne_bytes());
-            statx[0x80..0x84].copy_from_slice(&1u32.to_ne_bytes());
-            statx[0x84..0x88].copy_from_slice(&3u32.to_ne_bytes());
-            let mut stat = vec![0u8; size_of::<libc::stat>()];
-            let mode_offset = std::mem::offset_of!(libc::stat, st_mode);
-            let device_offset = std::mem::offset_of!(libc::stat, st_rdev);
-            stat[mode_offset..mode_offset + size_of::<libc::mode_t>()]
-                .copy_from_slice(&mode.to_ne_bytes());
-            stat[device_offset..device_offset + size_of::<libc::dev_t>()]
-                .copy_from_slice(&libc::makedev(1, 3).to_ne_bytes());
-            for snapshot in [
-                parse_statx_metadata(&statx).unwrap(),
-                parse_stat_metadata(&stat).unwrap(),
-            ] {
-                assert_eq!(snapshot["file_type"], expected);
-                assert_eq!(snapshot["mode"], mode);
-                assert_eq!(snapshot["executable"], true);
-                if matches!(kind, libc::S_IFCHR | libc::S_IFBLK) {
-                    assert_eq!(snapshot["device_major"], 1);
-                    assert_eq!(snapshot["device_minor"], 3);
-                } else {
-                    assert!(snapshot["device_major"].is_null());
-                    assert!(snapshot["device_minor"].is_null());
-                }
-            }
-            for length in 0..statx.len() {
-                assert!(parse_statx_metadata(&statx[..length]).is_none());
-            }
-            statx[..4].copy_from_slice(&1u32.to_ne_bytes());
-            let snapshot = parse_statx_metadata(&statx).unwrap();
-            assert_eq!(snapshot["file_type"], expected);
-            assert!(snapshot["mode"].is_null());
-            assert!(snapshot["executable"].is_null());
-            statx[..4].fill(0);
-            assert!(parse_statx_metadata(&statx).is_none());
-            assert!(parse_stat_metadata(&[]).is_none());
-        }
-    }
-
-    #[test]
-    fn snapshots_path_modes_with_lookup_and_symlink_semantics() {
+    fn snapshots_paths_with_stat_and_symlink_semantics() {
         let dir = tempfile::tempdir().unwrap();
         let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         file.as_file()
@@ -1465,48 +1218,94 @@ mod tests {
             .unwrap();
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(file.path(), &alias).unwrap();
+        let parent_alias = dir.path().join("parent-alias");
+        std::os::unix::fs::symlink(dir.path(), &parent_alias).unwrap();
+        let requested_child = parent_alias.join(file.path().file_name().unwrap());
+        for follow_symlinks in [true, false] {
+            let snapshot = populate_path_metadata(&requested_child, follow_symlinks);
+            assert_eq!(snapshot["path"], file.path().to_str().unwrap());
+            assert_eq!(snapshot["type"], "regular_file");
+            assert_eq!(snapshot["is_exec"], false);
+        }
         let directory = File::open(dir.path()).unwrap();
         let tid = std::process::id() as i32;
-        for (sys_nr, flags, expected_type) in [
-            (libc::SYS_faccessat, 0, "regular_file"),
-            (libc::SYS_faccessat2, 0, "regular_file"),
-            (libc::SYS_faccessat2, libc::AT_SYMLINK_NOFOLLOW, "symlink"),
-            (libc::SYS_readlinkat, 0, "symlink"),
-            (libc::SYS_unlinkat, 0, "symlink"),
-            (libc::SYS_renameat2, 0, "symlink"),
+        for (sys_nr, flags_index, nofollow) in [
+            (libc::SYS_newfstatat, 3, false),
+            (libc::SYS_newfstatat, 3, true),
+            (libc::SYS_statx, 2, false),
+            (libc::SYS_statx, 2, true),
+            (libc::SYS_faccessat2, 3, true),
+            (libc::SYS_readlinkat, 3, true),
+            (libc::SYS_unlinkat, 3, true),
         ] {
             for (dirfd, path) in [
                 (libc::AT_FDCWD, alias.to_str().unwrap()),
                 (directory.as_raw_fd(), "alias"),
             ] {
-                let metadata = snapshot_path_metadata(
+                let mut syscall_args = [dirfd as u64, 0, 0, 0, 0, 0];
+                if nofollow && !matches!(sys_nr, libc::SYS_unlinkat | libc::SYS_readlinkat) {
+                    syscall_args[flags_index] = libc::AT_SYMLINK_NOFOLLOW as u64;
+                }
+                let snapshot = snapshot_path_metadata(
                     tid,
                     sys_nr as u64,
-                    [dirfd as u64, 0, 0, flags as u64, 0, 0],
+                    syscall_args,
                     &json!({"path": path}),
-                    false,
                 )
                 .unwrap();
-                assert_eq!(metadata["file_type"], expected_type);
                 assert_eq!(
-                    metadata["mode"],
-                    if expected_type == "symlink" {
-                        fs_err::symlink_metadata(&alias).unwrap().mode()
-                    } else {
-                        libc::S_IFREG | 0o640
-                    }
+                    snapshot["type"],
+                    if nofollow { "symlink" } else { "regular_file" }
                 );
+                assert_eq!(snapshot["is_exec"], nofollow);
+                let expected = if nofollow { &alias } else { file.path() };
+                assert_eq!(snapshot["path"], expected.to_str().unwrap());
             }
         }
-        let metadata = snapshot_path_metadata(
-            tid,
-            libc::SYS_renameat2 as u64,
-            [0, 0, directory.as_raw_fd() as u64, 0, 0, 0],
-            &json!({"path2": file.path().file_name().unwrap().to_str().unwrap()}),
-            true,
-        )
-        .unwrap();
-        assert_eq!(metadata["mode"], libc::S_IFREG | 0o640);
+        for sys_nr in [libc::SYS_newfstatat, libc::SYS_statx] {
+            let snapshot = snapshot_path_metadata(
+                tid,
+                sys_nr as u64,
+                [file.as_raw_fd() as u64, 0, 0, 0, 0, 0],
+                &json!({"path": ""}),
+            )
+            .unwrap();
+            assert_eq!(snapshot["path"], file.path().to_str().unwrap());
+            assert_eq!(snapshot["is_exec"], false);
+        }
+    }
+
+    #[test]
+    fn traces_unlink_metadata_before_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("removed");
+        fs_err::write(&path, "data").unwrap();
+        let config = TraceConfig::new(
+            dir.path().to_path_buf(),
+            "worker",
+            BTreeMap::from([(libc::SYS_unlinkat, "unlinkat".to_string())]),
+        );
+        let mut command = pal::unix::process::Builder::new("/bin/rm");
+        command.args([path.to_str().unwrap()]);
+        command.set_trace_seccomp_filter(build_seccomp_filter(&config).unwrap());
+        let child = command.spawn().unwrap();
+        let pid = child.id();
+        let mut traced = TracedChild::start(child, "unlink", config).unwrap();
+        assert!(
+            futures::executor::block_on(traced.wait())
+                .unwrap()
+                .success()
+        );
+        let contents =
+            fs_err::read_to_string(dir.path().join(format!("worker-unlink.{pid}.jsonl"))).unwrap();
+        let event = contents
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| event["syscall"] == "unlinkat")
+            .unwrap();
+        assert_eq!(event["path_metadata"]["path"], path.to_str().unwrap());
+        assert_eq!(event["path_metadata"]["type"], "regular_file");
+        assert!(!path.exists());
     }
 
     #[test]
@@ -1542,16 +1341,23 @@ mod tests {
                 .lines()
                 .map(|line| serde_json::from_str::<Value>(line).unwrap())
                 .collect::<Vec<_>>();
+            assert!(events.iter().all(|event| {
+                [
+                    "opened_file",
+                    "path2_metadata",
+                    "timestamp_ns",
+                    "duration_ns",
+                    "trace_file",
+                ]
+                .iter()
+                .all(|field| event.get(*field).is_none())
+            }));
             assert!(
                 events.iter().any(|event| {
                     event["decoded_args"]["path"] == "/dev/null"
                         && event["result"] == 0
-                        && event["path_metadata"]["file_type"] == "character_device"
-                        && event["path_metadata"]["device_major"] == 1
-                        && event["path_metadata"]["device_minor"] == 3
-                        && event["path_metadata"]["mode"]
-                            == fs_err::metadata("/dev/null").unwrap().mode()
-                        && event["opened_file"].is_null()
+                        && event["path_metadata"]["type"] == "character_device"
+                        && event["path_metadata"]["path"] == "/dev/null"
                 }),
                 "{program}: {events:?}"
             );
@@ -1607,24 +1413,23 @@ mod tests {
             .find(|event| event["decoded_args"]["path"] == data.path().to_str().unwrap())
             .unwrap();
         assert!(opened["result"].as_i64().unwrap() >= 0);
-        assert_eq!(opened["opened_file"]["file_type"], "regular_file");
-        assert_eq!(opened["opened_file"]["mode"], libc::S_IFREG | 0o640);
-        assert_eq!(opened["opened_file"]["executable"], false);
-        assert_eq!(opened["opened_file"]["path"], data.path().to_str().unwrap());
-        assert!(opened["path_metadata"].is_null());
+        assert_eq!(opened["path_metadata"]["type"], "regular_file");
+        assert_eq!(opened["path_metadata"]["is_exec"], false);
+        assert_eq!(
+            opened["path_metadata"]["path"],
+            data.path().to_str().unwrap()
+        );
         let device = events
             .iter()
             .find(|event| event["decoded_args"]["path"] == "/dev/null")
             .unwrap();
-        assert_eq!(device["opened_file"]["file_type"], "character_device");
-        assert_eq!(device["opened_file"]["device_major"], 1);
-        assert_eq!(device["opened_file"]["device_minor"], 3);
+        assert_eq!(device["path_metadata"]["type"], "character_device");
         let failed = events
             .iter()
             .find(|event| event["result"].as_i64().unwrap() < 0)
             .unwrap();
         assert_eq!(failed["errno"], libc::ENOENT);
-        assert!(failed["opened_file"].is_null());
+        assert!(failed["path_metadata"].is_null());
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -1686,8 +1491,7 @@ mod tests {
         assert!(events.iter().any(|event| {
             event["decoded_args"]["path"] == data.path().to_str().unwrap()
                 && event["result"].as_i64().is_some_and(|fd| fd >= 0)
-                && event["opened_file"]["mode"] == libc::S_IFREG | 0o640
-                && event["opened_file"]["executable"] == false
+                && event["path_metadata"]["is_exec"] == false
         }));
         assert!(
             events
@@ -1715,8 +1519,8 @@ mod tests {
         assert!(events.iter().any(|event| {
             event["event"] == "syscall"
                 && event["decoded_args"]["path"] == "/dev/null"
-                && event["opened_file"]["file_type"] == "character_device"
-                && event["opened_file"]["path"] == "/dev/null"
+                && event["path_metadata"]["type"] == "character_device"
+                && event["path_metadata"]["path"] == "/dev/null"
                 && event["result"].as_i64().is_some_and(|result| result >= 0)
         }));
         assert!(
@@ -1726,7 +1530,7 @@ mod tests {
                     event["event"] == "syscall"
                         && event["result"].as_i64().is_some_and(|result| result < 0)
                 })
-                .all(|event| event["opened_file"].is_null())
+                .all(|event| event["path_metadata"].is_null())
         );
     }
 

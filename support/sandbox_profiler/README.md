@@ -103,10 +103,11 @@ integrated into the worker.
 
 #### Filesystem policy
 
-For absolute accesses, the profile builder grants exact observed pathnames using
-the operation's requested permissions, including failed accesses and accesses
-without a recorded result. CWD-anchored accesses instead share one read/execute directory
-grant, as described below.
+For accesses outside the worker's initial working directory, the profile builder
+grants exact absolute pathnames using the operation's requested permissions,
+including failed accesses and accesses without a recorded result. Paths beneath
+the initial working directory become relative grants and ordinarily share one
+read/execute directory grant, as described below.
 For example, accessing `/etc/hosts` grants `/etc/hosts`, never its parent `/etc`.
 Files, directories, symlinks, and unknown object types retain their observed paths,
 without consulting the profiler host's filesystem. An independently observed
@@ -127,6 +128,8 @@ Filesystem observations use `file_path, access mode, retval`, for example
 Successful results appear as `SUCCESS`. Error names come from the trace's errno
 when available, otherwise from the negative syscall result. Unmapped error
 numbers appear as `ERRNO_<number>`; missing outcomes appear as `UNKNOWN`.
+Each resolved requested path is recorded. A differing inspected accessed path
+is recorded separately with the same access mode and result.
 
 For relative pathname operations, `path_base` records the directory used to
 resolve `path`. For empty-path descriptor operations, the tracer preserves the
@@ -138,24 +141,27 @@ The filesystem observation uses `path_base` directly when `path` is empty.
 Non-path descriptor descriptions, such as `anon_inode:[eventpoll]`, and deleted-file
 annotations are preserved. When `path_base` is unavailable, the
 observation uses an explicit description such as
-`<empty pathname; statx; dirfd: 8>, RO, SUCCESS`. These descriptor-based
-observations do not produce additional pathname grants.
+`<NO_PATH_BASE; statx; dirfd: 8>, RO, SUCCESS`. Valid absolute descriptor targets
+follow the same requested/accessed path comparison and grant processing as
+other paths. Non-path descriptions and deleted-file annotations remain
+observations only.
 
 Read access to a successfully inspected regular file produces `.read_exec(...)`
-when its captured mode has any owner, group, or other execute bit (`mode & 0o111`).
+when its captured `is_exec` is true.
 Otherwise it produces `.read(...)`. If several successful snapshots disagree,
 any snapshot with execute bits keeps execution available, independent of event order.
 The observation log still describes the syscall's requested RO/RW access.
 Read access under `/sys` always produces `.read(...)`, which allows reads and
 directory traversal but not execution. Directories, other object types, failed
-accesses, and older traces without usable mode metadata retain the conservative
+accesses, and unavailable execution metadata retain the conservative
 `.read_exec(...)` fallback outside restricted ancestors.
 An observed read-only directory above a known non-executable file uses `.read(...)`;
 explicit executable file descendants retain separate `.read_exec(...)` grants.
-Write access produces non-executable `.read_write(...)` entries regardless of mode.
+Write access produces non-executable `.read_write(...)` entries regardless of `is_exec`.
 This is a mode-bit heuristic, not evidence of executable mappings: shared libraries
 without execute bits can still need executable mappings, so review their grants.
-The existing broad CWD grant is unchanged and can cover non-executable files.
+Ordinary CWD accesses share a broad directory grant unless a requested/accessed
+path pair needs precise permissions.
 `/proc` and `/tmp` are provided by the sandbox. Accesses remain in the
 observations without additional pathname grants. Root-wide grants are also
 excluded.
@@ -165,14 +171,21 @@ The tracer handles `open` on x86/x86-64 and `openat` on all supported architectu
 paths resolved against the tracee's CWD. `openat` uses the directory descriptor
 in argument 0, pathname in argument 1, and flags in argument 2.
 
-After a successful `open` or `openat`, the tracer records an `opened_file` object with the
-opened object's `file_type`, full numeric `mode` (including file type and permission
-bits), `executable` (whether any `0o111` bit is set), descriptor target `path`, and, for character/block
-devices, `device_major` and `device_minor`. It snapshots the returned descriptor
-at syscall exit using an `O_PATH` reference, without opening the device for I/O.
-Classification is best-effort: another thread can close or reuse a shared
-descriptor before the snapshot. Inspection failures record `file_type: "unknown"`.
-The original pathname and entry-time lookup base remain unchanged.
+All inspected filesystem syscalls use `populate_path_metadata()` to record one
+`path_metadata` object containing `type`, `is_exec`, and `path`. The helper opens
+an inspection handle with `O_PATH | O_CLOEXEC`, reads its metadata, derives
+`is_exec` from execute-permission bits, and captures the handle's pathname.
+It does not open the file or device for content I/O. Unavailable fields are null;
+failed inspection records `{"type": "unknown", "is_exec": null, "path": null}`.
+Failed syscalls emit null metadata. The profiler accepts only the new schema.
+
+For successful `open`/`openat`, the source is the returned FD through
+`/proc/<tid>/fd/<fd>`. For `statx`, `newfstatat`, and other pathname operations,
+the source is resolved through the worker's root, CWD, or directory FD.
+Supported empty-path accesses inspect the FD or CWD itself. The helper honors
+the syscall's symlink semantics, including `AT_SYMLINK_NOFOLLOW` for stat calls.
+`unlinkat` captures metadata before execution, saves it in `PendingSyscall`,
+and emits it only on success. Other captures happen at syscall exit.
 
 Confirmed character/block devices produce exact `.device(...)` grants
 instead of ordinary filesystem grants, including metadata-only queries and
@@ -182,23 +195,15 @@ also produce device grants. Known regular files, directories, symlinks, FIFOs,
 and sockets retain ordinary grants even beneath `/dev`. Classification never
 inspects the profiler host's filesystem.
 
-Successful `statx` and `newfstatat` calls also record
-`path_metadata`, decoded from the returned stat buffer, with the object's type,
-mode, execute-bit indicator, and device major/minor numbers. This preserves symlink-following semantics and
-avoids inspecting the pathname again on the tracer or profiler host. An unavailable
-stat buffer or a `statx` result without `STATX_TYPE` records an unknown type.
-When `STATX_MODE` is absent, `mode` and `executable` are null rather than guessed.
-Other threads can still modify a shared result buffer before it is read.
-
-Other successful pathname operations record best-effort `path_metadata` using
-an `O_PATH` snapshot through the tracee's root, CWD, or directory descriptor.
-Readlink, unlink, rename, and `faccessat2(AT_SYMLINK_NOFOLLOW)` inspect the link
-itself rather than its target. Unlink and rename snapshot before the syscall
-can remove a source; other operations snapshot at exit. Rename also records
-`path2_metadata` for its destination at entry. These snapshots are emitted only
-when the syscall succeeds; lookup failures record an unknown type.
-Concurrent pathname replacement, descriptor reuse, and namespace or symlink
-differences can affect these best-effort snapshots.
+The profiler compares the resolved requested pathname with `path_metadata.path`.
+When both are valid and different, it records matching grants for both. For
+example, read-only access through `/work/config` to `/shared/config` generates
+`.read(...)` grants for both paths. If the initial working directory is `/work`,
+the requested grant becomes `cwd.join("config")` and the accessed grant stays
+`/shared/config`. FD tracking uses the captured accessed path, or the requested
+absolute path when no inspected path is available. Equal paths are recorded once;
+unavailable metadata retains the requested-path behavior. Root, `/proc`, and `/tmp`
+exclusions apply to each path.
 
 Device grants remain separate during grant normalization. Independently observed
 directory accesses are preserved; read-only ancestors of write or device grants use
@@ -210,14 +215,14 @@ Device paths anchored to the worker's CWD retain exact `.device(...)` exceptions
 resolved against the runtime CWD, alongside the ordinary CWD grant.
 
 The tracer records the worker's startup `cwd` in `trace_started`, before releasing
-the child. Each decoded pathname retains the original `path`, a `path_origin`
-(`absolute`, `cwd_relative`, `dirfd_relative`, or `empty`), and the entry-time lookup
-root in `path_base`. For `AT_FDCWD` this root is the calling thread's CWD; otherwise
-it is the directory-FD target. `renameat2` records independent `path2_origin` and
-`path2_base` fields for the destination. Results and errno are preserved.
+the child. Each decoded pathname contains `path_base` followed by the original
+`path`. For `AT_FDCWD` the base is the calling thread's CWD; otherwise it is the
+directory-FD target. Results, errno, syscall numbers, and process/thread IDs are
+preserved. Trace events omit timestamps, durations, and the trace output pathname.
 
 When any access uses the startup-CWD anchor, the generated profile puts the
-runtime CWD first in the read/execute array, followed by absolute candidates:
+runtime CWD first in the read/execute array, followed by absolute candidates,
+unless paired paths require precise CWD grants:
 
 ```rust
 let cwd = std::env::current_dir().unwrap_or_default();
@@ -236,13 +241,26 @@ Individual ordinary CWD-anchored candidates, including failed library probes, ar
 replaced by the shared directory entry. This intentionally permits read/execute access throughout
 the worker's current directory instead of restricting access to observed entries.
 This grant does not add write or device-I/O permissions.
-Exact paths, lookup origins, roots, and results remain in the trace, and resolved
+When a requested/accessed pair includes a CWD-relative path, retain precise
+CWD grants rather than folding them into the broader directory grant. Resolve
+these paths with `cwd.join(path)` at runtime, keeping external targets absolute.
+Normalization propagates permission constraints between the paired paths.
+Exact paths, lookup bases, and results remain in the trace, and resolved
 paths and results remain in the observation log. The captured container directory
 is not embedded in generated grants.
-Directory-FD accesses inherit a CWD-relative anchor from successfully opened
-relative directories, including through duplicated descriptors. Other directory-FD
-roots remain absolute instead of being mistaken for the CWD. Absolute pathname
-accesses remain absolute.
+Requested and accessed paths use the same conversion: strip the recorded initial
+working directory from each absolute path when it is a path-component prefix,
+otherwise keep the path absolute. This also applies to explicitly absolute
+syscall pathnames. For initial directory `/work`, `/work/config` becomes `config`,
+`/work` becomes `.`, and `/worker/config` stays absolute.
+Directory-FD lookups resolve against the recorded `path_base`, including through
+duplicated descriptors. Relative and empty requested paths require a valid absolute
+`path_base`; missing, null, or invalid bases leave the requested path unresolved.
+An available inspected accessed path is still processed independently.
+Resolved paths then use the same conversion without retaining a separate relative FD path.
+Requested paths preserve `..` when combining the base and pathname and when
+converting to relative grants: `/work/link/../config` becomes `link/../config`,
+because collapsing `link/..` could change the target when `link` is a symlink.
 The shared CWD grant does not authorize paths outside that directory. No
 profiler-host filesystem lookup is used.
 
@@ -256,11 +274,10 @@ No fallback directory is granted. These remain candidate profiles.
 Absolute grants are minimized without inventing parents or comparing them with
 captured CWD-relative locations. The report's CWD policy contains one read/execute `"."`
 grant and any exact relative device exceptions when CWD-anchored accesses were observed. A changed CWD
-underneath the startup directory shares this directory grant. An unavailable
-startup anchor or a CWD-relative lookup outside it is reported as an error instead
-of emitting an incorrect portable grant. Unresolvable lookup roots remain
-observations. Older traces can use their first recorded CWD-relative lookup root
-as an anchor; regenerate traces when startup CWD equivalence is uncertain.
+underneath the startup directory shares this directory grant. Lookups outside
+that directory remain absolute, even when the syscall pathname was relative.
+The initial working directory comes only from `trace_started`; lookup bases do
+not replace it. Unresolvable lookup roots remain observations.
 
 #### Network policy
 

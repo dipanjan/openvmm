@@ -29,7 +29,6 @@ pub const RESOURCE_ACCESS_SYSCALLS: &[&str] = &[
     "faccessat2",     // int faccessat2(int dirfd, const char *path, int mode, int flags)
     "mkdirat",        // int mkdirat(int dirfd, const char *path, mode_t mode)
     "unlinkat",       // int unlinkat(int dirfd, const char *path, int flags)
-    "renameat2",      // int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, unsigned int flags)
     // Descriptor lifecycle shared by filesystem and network access
     "dup",            // int dup(int oldfd)
     "dup2",           // int dup2(int oldfd, int newfd)
