@@ -56,23 +56,8 @@ struct TraceAnalysis {
 
     absolute_grants: FilesystemGrants,
     cwd_grants: FilesystemGrants,
-    symlink_grants: Vec<(GrantPath, GrantPath)>,
 
     policy_network: sandbox::Network,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct GrantPath {
-    path: PathBuf,
-    is_cwd_relative: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum GrantAccess {
-    ReadExec,
-    Read,
-    ReadWrite,
-    Device,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -439,7 +424,7 @@ fn track_filesystem_access(
     }
 
     // Process requested path.
-    let requested_grant = if let Some(requested_path) = requested_path.as_ref() {
+    if let Some(requested_path) = requested_path.as_ref() {
         let is_device = is_device(requested_path, file_type);
         track_filesystem_path(
             requested_path,
@@ -450,13 +435,11 @@ fn track_filesystem_access(
             file_type,
             is_exec,
             trace_analysis,
-        )
-    } else {
-        None
-    };
+        );
+    }
 
     // Process accessed path if it differs from the requested path.
-    let accessed_grant = if let Some(accessed_path) = accessed_path.as_ref()
+    if let Some(accessed_path) = accessed_path.as_ref()
         && requested_path.as_ref() != Some(accessed_path)
     {
         let is_device = is_device(accessed_path, file_type);
@@ -469,10 +452,8 @@ fn track_filesystem_access(
             file_type,
             is_exec,
             trace_analysis,
-        )
-    } else {
-        None
-    };
+        );
+    }
 
     // Record the absolute target of the FD returned by a successful open.
     // Use the inspected accessed path, or the requested path as fallback.
@@ -486,24 +467,6 @@ fn track_filesystem_access(
                 absolute_path: path.clone(),
             },
         );
-    }
-
-    // Remember that these two paths refer to the same accessed object.
-    // Their grants were recorded above; this block saves their relationship
-    // in symlink_grants so later normalization keeps their permissions
-    // matching instead of adjusting each independently.
-    if let (Some(requested_grant), Some(accessed_grant)) = (requested_grant, accessed_grant)
-        && requested_grant != accessed_grant
-        && requested_path
-            .as_ref()
-            .is_some_and(|path| is_grantable_path(path))
-        && accessed_path
-            .as_ref()
-            .is_some_and(|path| is_grantable_path(path))
-    {
-        trace_analysis
-            .symlink_grants
-            .push((requested_grant, accessed_grant));
     }
 }
 
@@ -545,7 +508,7 @@ fn track_filesystem_path(
     file_type: Option<&str>,
     is_exec: Option<bool>,
     trace_analysis: &mut TraceAnalysis,
-) -> Option<GrantPath> {
+) {
     trace_analysis
         .observed_filesystem_paths
         .insert(format!("{}, {access}, {syscalls_status}", path.display()));
@@ -581,11 +544,6 @@ fn track_filesystem_path(
             }
         }
     }
-
-    Some(GrantPath {
-        path: grant_path,
-        is_cwd_relative,
-    })
 }
 
 fn is_grantable_path(path: &Path) -> bool {
@@ -641,189 +599,47 @@ fn describe_unresolved_path(
     )
 }
 
-// Apply multiple strategies to remove redundant filesystem grants and keep
-// permissions consistent between requested paths and their inspected targets.
+// Apply multiple strategies to remove redundant filesystem grants.
 fn normalize_filesystem_grants(trace_analysis: &mut TraceAnalysis) {
-    // 1. If either paired path was observed with execute bits, record that
-    // for both paths before minimizing their grants.
-    sync_exec_bits_between_path_aliases(trace_analysis);
-
-    // 2. Reduce the absolute grants: remove grants covered by ancestors or
-    // other permission classes, and preserve read versus read/execute exceptions.
+    // Remove absolute grants whose access is already provided by other grants.
+    // Keep separate grants when a child needs different permissions from its parent.
     minimize_filesystem_grants(&mut trace_analysis.absolute_grants);
+    // Remove CWD-relative grants whose access is already provided by other grants.
+    // Keep separate grants when a child needs different permissions from its parent.
+    minimize_filesystem_grants(&mut trace_analysis.cwd_grants);
+    // Remove RX grants covered by blanket CWD RX.
+    remove_grants_covered_by_blanket_cwd_rx(&mut trace_analysis.cwd_grants);
+}
 
-    // 3. Choose how to reduce grants relative to the worker's initial CWD.
-    // If any alias pair includes a CWD-relative path, keep individual paths and
-    // their permissions so the pair can still be synchronized below.
-    // Example: relative config is paired with absolute /etc/tool.conf -> retain
-    // config's specific permissions rather than replacing them with ".".
-    let precise_cwd = trace_analysis
-        .symlink_grants
+// Remove redundant CWD-relative RX grants; leaving other grant types unchanged.
+// Example: CWD = "/work"; which is RX by default.
+// CWD-relative grants before -> after:
+// - RX "."           -> removed: blanket RX covers /work.
+// - RX "tool"        -> removed: blanket RX covers /work/tool.
+// - RO "data"        -> retained: restrict execution under /work/data.
+// - RX "data/tool"   -> retained: allow execution despite RO /work/data.
+// - RX "link/../tool" -> retained: symlink traversal may resolve outside CWD.
+fn remove_grants_covered_by_blanket_cwd_rx(grants: &mut FilesystemGrants) {
+    let read_only_paths: Vec<_> = grants
+        .policy_read_paths
         .iter()
-        .any(|(requested, accessed)| requested.is_cwd_relative || accessed.is_cwd_relative);
-    if precise_cwd {
-        // Reduce redundant relative paths using the same rules as absolute paths.
-        // Example: Read config + Read config/settings -> Read config.
-        minimize_filesystem_grants(&mut trace_analysis.cwd_grants);
-    } else if !trace_analysis.cwd_grants.is_empty() {
-        // Without such pairs, use the existing blanket CWD policy: replace
-        // individual read/write grants with a read/execute grant for ".".
-        // Keep device grants separately. Default clears the per-file execution
-        // evidence and non-executable restrictions, making "." executable.
-        // Example: Read config + ReadWrite output + Device devices/kvm ->
-        // ReadExec "." + Device devices/kvm.
-        let device_paths = std::mem::take(&mut trace_analysis.cwd_grants.policy_device_paths);
-        trace_analysis.cwd_grants = FilesystemGrants {
-            policy_read_paths: BTreeSet::from([PathBuf::from(".")]),
-            policy_device_paths: device_paths,
-            ..Default::default()
-        };
-    }
-
-    // 4. Synchronize the effective permission classes after reduction.
-    // Ancestor grants and non-executable restrictions can affect the two paths
-    // differently even if their original grants matched. Repeat both this
-    // synchronization and reduction until no pair needs another adjustment.
-    // Example: paired /etc/tool.conf and /run/tool.conf inherit Read and
-    // ReadWrite respectively from /etc and /run -> give both ReadWrite.
-    loop {
-        let mut changes = Vec::new();
-        for (requested, accessed) in &trace_analysis.symlink_grants {
-            // Compare effective access, including inherited ancestor coverage
-            // and execution restrictions, rather than just exact grant entries.
-            let requested_access =
-                grant_access(grants_for(trace_analysis, requested), &requested.path);
-            let accessed_access =
-                grant_access(grants_for(trace_analysis, accessed), &accessed.path);
-            if requested_access != accessed_access {
-                // GrantAccess's declared order defines the reconciliation rule:
-                // Device wins over ReadWrite, which wins over Read, which wins
-                // over ReadExec. For example, Read + ReadExec becomes Read on
-                // both paths; Read + ReadWrite becomes ReadWrite on both.
-                let access = requested_access.max(accessed_access);
-                changes.push((requested.clone(), access));
-                changes.push((accessed.clone(), access));
-            }
-        }
-        // All pairs now have matching effective access, no more changes;
-        // normalization is done.
-        if changes.is_empty() {
-            break;
-        }
-        // Apply the chosen class to both paths. Collecting changes first also
-        // lets connected pairs propagate their requirements over later passes.s
-        for (grant_path, access) in changes {
-            let grants = if grant_path.is_cwd_relative {
-                &mut trace_analysis.cwd_grants
-            } else {
-                &mut trace_analysis.absolute_grants
-            };
-            match access {
-                GrantAccess::Read => {
-                    // Reinsert an explicit read grant in case ancestor pruning
-                    // removed it, and prevent this path from regaining execute
-                    // permission through an executable ancestor.
-                    // Example: paired /opt/alias and /data/file have ReadExec
-                    // and Read -> add explicit Read /opt/alias without execution.
-                    grants.policy_read_paths.insert(grant_path.path.clone());
-                    grants.non_exec_paths.insert(grant_path.path);
-                }
-                GrantAccess::ReadWrite => {
-                    grants.policy_read_write_paths.insert(grant_path.path);
-                }
-                GrantAccess::Device => {
-                    grants.policy_device_paths.insert(grant_path.path);
-                }
-                // Unequal classes cannot have ReadExec as their maximum:
-                // it is the first (lowest) variant in GrantAccess.
-                GrantAccess::ReadExec => unreachable!(),
-            }
-        }
-        // Remove entries superseded by the newly added grants and recalculate
-        // execution restrictions. Those changes may affect another alias pair,
-        // so the next pass compares the reduced grants again.
-        // Example: adding ReadWrite /etc/tool.conf supersedes an existing
-        // Read /etc/tool.conf; reduction removes that redundant read entry.
-        minimize_filesystem_grants(&mut trace_analysis.absolute_grants);
-        if precise_cwd {
-            minimize_filesystem_grants(&mut trace_analysis.cwd_grants);
-        }
-    }
+        .filter(|path| !is_path_executable(grants, path))
+        .cloned()
+        .collect();
+    let mut read_paths = std::mem::take(&mut grants.policy_read_paths);
+    read_paths.retain(|path| {
+        !is_path_executable(grants, path)
+            || path
+                .components()
+                .any(|component| component == Component::ParentDir)
+            || read_only_paths
+                .iter()
+                .any(|parent| parent == Path::new(".") || path.starts_with(parent))
+    });
+    grants.policy_read_paths = read_paths;
 }
 
-// If either paired path was observed with execute bits, record that
-// for both paths before minimizing their grants.
-// The requested path and inspected target describe the same accessed object,
-// so an executable observation for either path applies to both. Doing this
-// first lets minimize_filesystem_grants preserve executable exceptions beneath
-// non-executable read grants.
-// Example: requested /usr/bin/tool has no execution observation, but its
-// inspected target /opt/tool/bin/tool is executable -> mark both executable.
-//
-// Repeat because pairs can form chains: A-B and B-C may require another
-// pass before an executable observation for A reaches C.
-fn sync_exec_bits_between_path_aliases(trace_analysis: &mut TraceAnalysis) {
-    loop {
-        let mut changes = Vec::new();
-        for (requested, accessed) in &trace_analysis.symlink_grants {
-            let requested_exec = grants_for(trace_analysis, requested)
-                .path_executability_map
-                .get(&requested.path)
-                .copied();
-            let accessed_exec = grants_for(trace_analysis, accessed)
-                .path_executability_map
-                .get(&accessed.path)
-                .copied();
-
-            if (requested_exec == Some(true) || accessed_exec == Some(true))
-                && requested_exec != accessed_exec
-            {
-                changes.push(requested.clone());
-                changes.push(accessed.clone());
-            }
-        }
-
-        if changes.is_empty() {
-            break;
-        }
-
-        // Record executable status for each paired path, so
-        // grant reduction uses the same status for both.
-        for grant_path in changes {
-            let grants = if grant_path.is_cwd_relative {
-                &mut trace_analysis.cwd_grants
-            } else {
-                &mut trace_analysis.absolute_grants
-            };
-            grants.path_executability_map.insert(grant_path.path, true);
-        }
-    }
-}
-
-fn grants_for<'a>(
-    trace_analysis: &'a TraceAnalysis,
-    grant_path: &GrantPath,
-) -> &'a FilesystemGrants {
-    if grant_path.is_cwd_relative {
-        &trace_analysis.cwd_grants
-    } else {
-        &trace_analysis.absolute_grants
-    }
-}
-
-fn grant_access(grants: &FilesystemGrants, path: &Path) -> GrantAccess {
-    if grants.policy_device_paths.contains(path) {
-        GrantAccess::Device
-    } else if is_covered(path, &grants.policy_read_write_paths) {
-        GrantAccess::ReadWrite
-    } else if is_path_executable(grants, path) {
-        GrantAccess::ReadExec
-    } else {
-        GrantAccess::Read
-    }
-}
-
-// Reduce the absolute grants: remove grants covered by ancestors or
+// Reduce an absolute or CWD-relative grant set: remove grants covered by ancestors or
 // other permission classes, and preserve read versus read/execute exceptions.
 // Examples:
 // - Read /data + Read /data/config -> Read /data.
@@ -1203,14 +1019,11 @@ fn render_profile(
     .unwrap();
 
     // Generate filesystem grants.
-    let has_cwd = !trace_analysis.cwd_grants.is_empty();
-    if has_cwd {
-        writeln!(
-            source,
-            "    let cwd = std::env::current_dir().unwrap_or_default();"
-        )
-        .unwrap();
-    }
+    writeln!(
+        source,
+        "    let cwd = std::env::current_dir().unwrap_or_default();"
+    )
+    .unwrap();
     render_filesystem_grants(&mut source, trace_analysis);
 
     // Generate network rules.
@@ -1237,7 +1050,7 @@ fn render_profile(
     source
 }
 
-// CWD-anchored observations share the first read/execute entry. A failed CWD
+// Emit blanket CWD read/execute access alongside observed path-specific grants. A failed CWD
 // lookup or non-UTF-8 CWD produces an empty string, which the existence check skips.
 fn render_filesystem_grants(source: &mut String, trace_analysis: &TraceAnalysis) {
     let mut groups: BTreeMap<&str, Vec<&Path>> = BTreeMap::new();
@@ -1267,14 +1080,12 @@ fn render_filesystem_grants(source: &mut String, trace_analysis: &TraceAnalysis)
     }
     let cwd_grants = &trace_analysis.cwd_grants;
     for path in &cwd_grants.policy_read_paths {
-        if path != Path::new(".") {
-            let method = if is_path_executable(cwd_grants, path) {
-                "read_exec"
-            } else {
-                "read"
-            };
-            groups.entry(method).or_default().push(path);
-        }
+        let method = if is_path_executable(cwd_grants, path) {
+            "read_exec"
+        } else {
+            "read"
+        };
+        groups.entry(method).or_default().push(path);
     }
     for (method, paths) in [
         ("read_write", &cwd_grants.policy_read_write_paths),
@@ -1292,13 +1103,7 @@ fn render_filesystem_grants(source: &mut String, trace_analysis: &TraceAnalysis)
         ("device", "Device access."),
     ] {
         let paths = groups.get(method).map(Vec::as_slice).unwrap_or_default();
-        let include_cwd = cwd_grants.policy_read_paths.contains(Path::new("."))
-            && method
-                == if is_path_executable(cwd_grants, Path::new(".")) {
-                    "read_exec"
-                } else {
-                    "read"
-                };
+        let include_cwd = method == "read_exec";
         if paths.is_empty() && !include_cwd {
             continue;
         }
@@ -1557,7 +1362,7 @@ mod tests {
     }
 
     #[test]
-    fn symlink_aliases_share_constraints_from_other_observations() {
+    fn symlink_aliases_keep_independent_ancestor_restrictions() {
         let mut analysis = analyze_events(&[
             serde_json::json!({
                 "event": "syscall", "syscall": "openat", "result": 5,
@@ -1574,7 +1379,7 @@ mod tests {
         normalize_filesystem_grants(&mut analysis);
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         assert!(
-            has_generated_grant(&source, "read", "/aliases/item"),
+            has_generated_grant(&source, "read_exec", "/aliases/item"),
             "{source}"
         );
         assert!(
@@ -1584,7 +1389,7 @@ mod tests {
     }
 
     #[test]
-    fn identical_or_unavailable_metadata_paths_do_not_add_alias_grants() {
+    fn identical_or_unavailable_metadata_paths_do_not_add_target_grants() {
         for path in [
             Value::Null,
             serde_json::json!("/aliases/item"),
@@ -1597,7 +1402,6 @@ mod tests {
                 "decoded_args": {"path": "/aliases/item"},
                 "path_metadata": {"type": "regular_file", "is_exec": false, "path": path}
             })]);
-            assert!(analysis.symlink_grants.is_empty());
             assert_eq!(
                 analysis.absolute_grants.policy_read_paths,
                 BTreeSet::from([PathBuf::from("/aliases/item")])
@@ -1606,7 +1410,7 @@ mod tests {
     }
 
     #[test]
-    fn symlink_read_restrictions_survive_executable_parent_pruning() {
+    fn symlink_target_restrictions_do_not_restrict_executable_alias_parent() {
         let mut analysis = analyze_events(&[
             serde_json::json!({
                 "event": "syscall", "syscall": "openat", "result": 5,
@@ -1624,7 +1428,11 @@ mod tests {
         normalize_filesystem_grants(&mut analysis);
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         assert!(
-            has_generated_grant(&source, "read", "/aliases/item"),
+            has_generated_grant(&source, "read_exec", "/aliases"),
+            "{source}"
+        );
+        assert!(
+            !has_generated_grant(&source, "read", "/aliases/item"),
             "{source}"
         );
         assert!(
@@ -1634,7 +1442,7 @@ mod tests {
     }
 
     #[test]
-    fn symlink_aliases_accumulate_execute_evidence_across_paths() {
+    fn symlink_aliases_accumulate_execute_evidence_per_path() {
         for observations in [
             [("/aliases/first", false), ("/aliases/second", true)],
             [("/aliases/second", true), ("/aliases/first", false)],
@@ -1648,8 +1456,56 @@ mod tests {
             let mut analysis = analyze_events(&events);
             normalize_filesystem_grants(&mut analysis);
             let source = render_profile("vm", "vm_worker", &analysis, &[]);
-            for path in ["/aliases/first", "/aliases/second", "/targets/item"] {
+            assert!(
+                has_generated_grant(&source, "read", "/aliases/first"),
+                "{source}"
+            );
+            for path in ["/aliases/second", "/targets/item"] {
                 assert!(has_generated_grant(&source, "read_exec", path), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn symlink_paths_keep_independent_write_requirements() {
+        for (alias, cwd) in [("/etc/alias", None), ("config", Some("/work"))] {
+            for reverse in [false, true] {
+                let mut events = vec![
+                    serde_json::json!({
+                        "event": "syscall", "syscall": "openat", "result": 5,
+                        "args": [AT_FDCWD, 0, 0, 0, 0, 0],
+                        "decoded_args": {"path_base": cwd, "path": alias},
+                        "path_metadata": {
+                            "type": "regular_file", "is_exec": false, "path": "/run/file"
+                        }
+                    }),
+                    serde_json::json!({
+                        "event": "syscall", "syscall": "openat", "result": 6,
+                        "args": [AT_FDCWD, 0, O_RDWR, 0, 0, 0],
+                        "decoded_args": {"path": "/run/file"},
+                        "path_metadata": {
+                            "type": "regular_file", "is_exec": false, "path": "/run/file"
+                        }
+                    }),
+                ];
+                if reverse {
+                    events.reverse();
+                }
+                if let Some(cwd) = cwd {
+                    events.insert(0, serde_json::json!({"event": "trace_started", "cwd": cwd}));
+                }
+                let mut analysis = analyze_events(&events);
+                normalize_filesystem_grants(&mut analysis);
+                let source = render_profile("vm", "vm_worker", &analysis, &[]);
+                assert!(has_generated_grant(&source, "read", alias), "{source}");
+                assert!(
+                    has_generated_grant(&source, "read_write", "/run/file"),
+                    "{source}"
+                );
+                assert!(
+                    !has_generated_grant(&source, "read_write", alias),
+                    "{source}"
+                );
             }
         }
     }
@@ -1684,7 +1540,7 @@ mod tests {
 
     #[test]
     fn requested_and_accessed_paths_use_the_same_cwd_conversion() {
-        for (requested, accessed, relative_paths, absolute_paths, pair_count) in [
+        for (requested, accessed, relative_paths, absolute_paths, additional_observations) in [
             ("/work/config", "/work/config", vec!["config"], vec![], 0),
             (
                 "config",
@@ -1742,8 +1598,10 @@ mod tests {
                 absolute_paths.into_iter().map(PathBuf::from).collect(),
                 "{requested} -> {accessed}"
             );
-            assert_eq!(analysis.symlink_grants.len(), pair_count);
-            assert_eq!(analysis.observed_filesystem_paths.len(), pair_count + 1);
+            assert_eq!(
+                analysis.observed_filesystem_paths.len(),
+                additional_observations + 1
+            );
         }
     }
 
@@ -1811,7 +1669,6 @@ mod tests {
                 has_generated_grant(&source, "read", "/targets/item"),
                 "{source}"
             );
-            assert!(analysis.symlink_grants.is_empty());
             assert_eq!(
                 analysis.fd_to_path_map[&5].absolute_path(),
                 Some(&PathBuf::from("/targets/item"))
@@ -1844,17 +1701,12 @@ mod tests {
             }
         );
         assert_eq!(
-            analysis.symlink_grants,
-            vec![(
-                GrantPath {
-                    path: PathBuf::from("alias"),
-                    is_cwd_relative: true
-                },
-                GrantPath {
-                    path: PathBuf::from("/shared/data"),
-                    is_cwd_relative: false
-                },
-            )]
+            analysis.cwd_grants.policy_read_paths,
+            BTreeSet::from([PathBuf::from("alias")])
+        );
+        assert_eq!(
+            analysis.absolute_grants.policy_read_paths,
+            BTreeSet::from([PathBuf::from("/shared/data")])
         );
     }
 
@@ -1895,7 +1747,6 @@ mod tests {
             has_generated_grant(&source, "read", "/shared/data"),
             "{source}"
         );
-        assert_eq!(analysis.symlink_grants.len(), 1);
         assert!(analysis.fd_to_path_map.is_empty());
         assert_eq!(
             analysis.observed_filesystem_paths,
@@ -1920,7 +1771,6 @@ mod tests {
             has_generated_grant(&source, "read", "/shared/data"),
             "{source}"
         );
-        assert!(analysis.symlink_grants.is_empty());
         assert!(analysis.fd_to_path_map.is_empty());
     }
 
@@ -1996,7 +1846,71 @@ mod tests {
     }
 
     #[test]
-    fn folds_cwd_paths_into_first_read_exec_entry_and_returns_builder() {
+    fn removes_cwd_rx_grants_covered_by_blanket_access() {
+        let mut analysis = TraceAnalysis::default();
+        analysis
+            .cwd_grants
+            .policy_read_paths
+            .extend([".", "libc.so.6", "glibc-hwcaps/x86-64-v2/libc.so.6"].map(PathBuf::from));
+        normalize_filesystem_grants(&mut analysis);
+        assert!(analysis.cwd_grants.policy_read_paths.is_empty());
+        let source = render_profile("vm", "vm_worker", &analysis, &[]);
+        assert!(source.contains("cwd.to_str().unwrap_or_default()"));
+        for path in [".", "libc.so.6", "glibc-hwcaps/x86-64-v2/libc.so.6"] {
+            assert!(!has_generated_grant(&source, "read_exec", path), "{source}");
+        }
+    }
+
+    #[test]
+    fn blanket_cwd_deduplication_preserves_restrictions_and_parent_components() {
+        let mut analysis = TraceAnalysis::default();
+        analysis.cwd_grants.policy_read_paths.extend(
+            [
+                "data",
+                "data/tool",
+                "config",
+                "alias/../tool",
+                "../outside",
+                "library.so",
+            ]
+            .map(PathBuf::from),
+        );
+        analysis.cwd_grants.path_executability_map.extend([
+            (PathBuf::from("config"), false),
+            (PathBuf::from("data/tool"), true),
+        ]);
+        analysis
+            .cwd_grants
+            .policy_read_write_paths
+            .insert(PathBuf::from("data/state"));
+        analysis
+            .cwd_grants
+            .policy_device_paths
+            .insert(PathBuf::from("data/device"));
+        normalize_filesystem_grants(&mut analysis);
+        assert_eq!(
+            analysis.cwd_grants.policy_read_paths,
+            ["data", "data/tool", "config", "alias/../tool", "../outside"]
+                .map(PathBuf::from)
+                .into()
+        );
+        let source = render_profile("vm", "vm_worker", &analysis, &[]);
+        for (method, path) in [
+            ("read", "data"),
+            ("read", "config"),
+            ("read_exec", "data/tool"),
+            ("read_exec", "alias/../tool"),
+            ("read_exec", "../outside"),
+            ("read_write", "data/state"),
+            ("device", "data/device"),
+        ] {
+            assert!(has_generated_grant(&source, method, path), "{source}");
+        }
+        assert!(!has_generated_grant(&source, "read_exec", "library.so"));
+    }
+
+    #[test]
+    fn emits_blanket_cwd_access_and_preserves_path_specific_grants() {
         let mut analysis = TraceAnalysis::default();
         analysis.absolute_grants.policy_read_paths.extend([
             PathBuf::from("/sys/example"),
@@ -2006,6 +1920,10 @@ mod tests {
             .cwd_grants
             .policy_read_paths
             .insert(PathBuf::from("library.so"));
+        analysis
+            .cwd_grants
+            .path_executability_map
+            .insert(PathBuf::from("library.so"), false);
         for (grants, prefix) in [
             (&mut analysis.absolute_grants, "/captured-only/"),
             (&mut analysis.cwd_grants, ""),
@@ -2020,9 +1938,12 @@ mod tests {
         normalize_filesystem_grants(&mut analysis);
         assert_eq!(
             analysis.cwd_grants.policy_read_paths,
-            BTreeSet::from([PathBuf::from(".")])
+            BTreeSet::from([PathBuf::from("library.so")])
         );
-        assert!(analysis.cwd_grants.policy_read_write_paths.is_empty());
+        assert_eq!(
+            analysis.cwd_grants.policy_read_write_paths,
+            BTreeSet::from([PathBuf::from("state")])
+        );
         assert_eq!(
             analysis.cwd_grants.policy_device_paths,
             BTreeSet::from([PathBuf::from("device")])
@@ -2033,6 +1954,9 @@ mod tests {
             ("read_exec", "/captured-only/library.so"),
             ("read_write", "/captured-only/state"),
             ("device", "/captured-only/device"),
+            ("read", "library.so"),
+            ("read_write", "state"),
+            ("device", "device"),
         ] {
             assert!(has_generated_grant(&source, method, path));
             assert_eq!(
@@ -2062,9 +1986,7 @@ mod tests {
         assert!(!source.contains(".flatten()"));
         assert!(source.contains("let resolved_path = cwd.join(path);"));
         assert!(has_generated_grant(&source, "device", "device"));
-        for path in ["library.so", "state", "device-info"] {
-            assert!(!source.contains(&rust_string(path)));
-        }
+        assert!(!source.contains(&rust_string("device-info")));
         assert!(source.contains("pub fn vm_worker() -> Builder {"));
         assert!(source.contains("\n    profile\n"));
         assert!(!source.contains("Result<Builder>"));
@@ -2091,6 +2013,14 @@ mod tests {
     }
 
     #[test]
+    fn emits_blanket_cwd_access_without_cwd_observations() {
+        let source = render_profile("vm", "vm_worker", &TraceAnalysis::default(), &[]);
+        assert!(source.contains("let cwd = std::env::current_dir().unwrap_or_default();"));
+        assert!(source.contains("cwd.to_str().unwrap_or_default()"));
+        assert!(source.contains("profile = profile.read_exec(path);"));
+    }
+
+    #[test]
     fn generates_read_exec_loop_for_cwd_without_absolute_candidates() {
         let mut analysis = TraceAnalysis::default();
         analysis
@@ -2107,7 +2037,7 @@ mod tests {
         assert!(source.contains("\n    ] {\n"));
         assert!(source.contains("let path = std::path::Path::new(path);"));
         assert!(!source.contains(".flatten()"));
-        assert!(!source.contains("\"missing.so\""));
+        assert!(!has_generated_grant(&source, "read_exec", "missing.so"));
         assert!(!source.contains("profile.read_write("));
     }
 
@@ -2463,7 +2393,7 @@ mod tests {
             "read_write",
             "/captured-only/config/state"
         ));
-        assert!(!source.contains(".read_exec("));
+        assert_eq!(source.matches("profile.read_exec(path)").count(), 1);
     }
 
     #[test]
@@ -3067,7 +2997,7 @@ mod tests {
         let source =
             fs_err::read_to_string(temp.path().join("profiles").join("vm_worker.rs")).unwrap();
         assert!(!source.contains("profile.read("));
-        assert!(!source.contains("profile.read_exec("));
+        assert_eq!(source.matches("profile.read_exec(path)").count(), 1);
         assert!(!source.contains("profile.read_write("));
         for path in [
             "/captured-only/disks/vda",
@@ -3121,7 +3051,7 @@ mod tests {
             "read_write",
             "/captured-only/devices/writable/state"
         ));
-        assert!(!source.contains(".read_exec("));
+        assert_eq!(source.matches("profile.read_exec(path)").count(), 1);
         assert!(has_generated_grant(
             &source,
             "device",
@@ -3324,10 +3254,7 @@ mod tests {
                 PathBuf::from("/captured-only/disks/vda"),
             ])
         );
-        assert_eq!(
-            analysis.cwd_grants.policy_read_paths,
-            BTreeSet::from([PathBuf::from(".")])
-        );
+        assert!(analysis.cwd_grants.policy_read_paths.is_empty());
         assert_eq!(
             analysis.cwd_grants.policy_device_paths,
             BTreeSet::from([PathBuf::from("alias")])
@@ -3386,7 +3313,7 @@ mod tests {
             normalize_filesystem_grants(&mut analysis);
             let source = render_profile("vm", "vm_worker", &analysis, &[]);
             assert!(has_generated_grant(&source, "read", "/dev"));
-            assert!(!source.contains(".read_exec("));
+            assert_eq!(source.matches("profile.read_exec(path)").count(), 1);
             assert!(has_generated_grant(&source, "device", "/dev/null"));
             assert!(!has_generated_grant(&source, "read", "/dev/null"));
             assert!(!has_generated_grant(&source, "read_write", "/dev/null"));
@@ -3445,7 +3372,7 @@ mod tests {
                 path.to_str().unwrap()
             ));
         }
-        assert!(!source.contains("profile.read_exec(path)"));
+        assert_eq!(source.matches("profile.read_exec(path)").count(), 1);
     }
 
     #[test]
@@ -3526,9 +3453,14 @@ mod tests {
         assert!(source.contains("-> Builder"));
         assert!(source.contains("let cwd = std::env::current_dir().unwrap_or_default();"));
         assert!(source.contains("cwd.to_str().unwrap_or_default()"));
-        for path in ["state", "state/data", "lib", "links/../data"] {
-            assert!(!source.contains(&rust_string(path)));
+        for (method, path) in [
+            ("read", "state"),
+            ("read_write", "state/data"),
+            ("read_exec", "links/../data"),
+        ] {
+            assert!(has_generated_grant(&source, method, path), "{source}");
         }
+        assert!(!has_generated_grant(&source, "read_exec", "lib"));
         assert!(has_generated_grant(
             &source,
             "read_exec",
@@ -3587,7 +3519,7 @@ mod tests {
             source.matches("cwd.to_str().unwrap_or_default()").count(),
             1
         );
-        assert!(!source.contains("\"libc.so.6\""));
+        assert!(!has_generated_grant(&source, "read_exec", "libc.so.6"));
         let log =
             fs_err::read_to_string(temp.path().join("profiles").join("vm_worker.log")).unwrap();
         for id in ["first", "second"] {

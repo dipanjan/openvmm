@@ -196,8 +196,9 @@ and sockets retain ordinary grants even beneath `/dev`. Classification never
 inspects the profiler host's filesystem.
 
 The profiler compares the resolved requested pathname with `path_metadata.path`.
-When both are valid and different, it records matching grants for both. For
-example, read-only access through `/work/config` to `/shared/config` generates
+When both are valid and different, it records grants for both using the same
+syscall access and captured metadata. For example, read-only access through
+`/work/config` to `/shared/config` generates
 `.read(...)` grants for both paths. If the initial working directory is `/work`,
 the requested grant becomes `cwd.join("config")` and the accessed grant stays
 `/shared/config`. FD tracking uses the captured accessed path, or the requested
@@ -220,9 +221,8 @@ the child. Each decoded pathname contains `path_base` followed by the original
 directory-FD target. Results, errno, syscall numbers, and process/thread IDs are
 preserved. Trace events omit timestamps, durations, and the trace output pathname.
 
-When any access uses the startup-CWD anchor, the generated profile puts the
-runtime CWD first in the read/execute array, followed by absolute candidates,
-unless paired paths require precise CWD grants:
+Every generated profile puts the runtime CWD first in the read/execute array,
+independently of observed paths or alias relationships:
 
 ```rust
 let cwd = std::env::current_dir().unwrap_or_default();
@@ -237,14 +237,22 @@ for path in [
 }
 ```
 
-Individual ordinary CWD-anchored candidates, including failed library probes, are
-replaced by the shared directory entry. This intentionally permits read/execute access throughout
-the worker's current directory instead of restricting access to observed entries.
-This grant does not add write or device-I/O permissions.
-When a requested/accessed pair includes a CWD-relative path, retain precise
-CWD grants rather than folding them into the broader directory grant. Resolve
-these paths with `cwd.join(path)` at runtime, keeping external targets absolute.
-Normalization propagates permission constraints between the paired paths.
+This blanket grant permits read/execute access throughout the worker's current
+directory. It does not add write or device-I/O permissions. Observed CWD-relative
+grants are minimized separately. Normalization removes read/execute grants covered
+by the blanket policy, including `"."`, and retains read-only, read-write, and device
+paths. Executable exceptions beneath read-only grants remain explicit. Paths
+containing `..` are retained because symlink traversal can resolve them outside CWD.
+Resolve retained paths with `cwd.join(path)` at runtime, keeping external targets
+absolute.
+Writable descendants can overlap the blanket RX grant; the current sandbox's
+write/execute-overlap validation rejects such profiles. Sandbox enforcement is
+unchanged by this profiler policy.
+Normalization minimizes each path's grants independently. For example, a
+read-only open through `/etc/alias` followed by a read-write open directly on
+its target `/run/file` retains `.read("/etc/alias")` and
+`.read_write("/run/file")`. Execute-bit observations accumulate per path;
+previously recorded aliases are updated only when they appear in a new event.
 Exact paths, lookup bases, and results remain in the trace, and resolved
 paths and results remain in the observation log. The captured container directory
 is not embedded in generated grants.
