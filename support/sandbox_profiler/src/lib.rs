@@ -61,13 +61,15 @@ struct TraceAnalysis {
 /// Filesystem grants with absolute or worker-CWD-relative paths.
 #[derive(Debug, Default)]
 pub struct FilesystemGrants {
-    /// Read-only paths.
+    /// Read paths; after normalization, only read-only paths.
     pub policy_read_paths: BTreeSet<PathBuf>,
+    /// Read-execute paths populated by normalization.
+    pub policy_read_exec_paths: BTreeSet<PathBuf>,
     /// Read-write paths.
     pub policy_read_write_paths: BTreeSet<PathBuf>,
     /// Device-I/O paths.
     pub policy_device_paths: BTreeSet<PathBuf>,
-    path_executability_map: BTreeMap<PathBuf, bool>,
+    path_exec_map: BTreeMap<PathBuf, bool>,
     non_exec_paths: BTreeSet<PathBuf>,
 }
 
@@ -75,6 +77,7 @@ pub struct FilesystemGrants {
 impl FilesystemGrants {
     fn is_empty(&self) -> bool {
         self.policy_read_paths.is_empty()
+            && self.policy_read_exec_paths.is_empty()
             && self.policy_read_write_paths.is_empty()
             && self.policy_device_paths.is_empty()
     }
@@ -472,10 +475,7 @@ fn track_filesystem_path(
                 && let Some(is_exec) = is_exec
             {
                 // Keep execution if any successful snapshot observed execute bits.
-                *grants
-                    .path_executability_map
-                    .entry(grant_path.clone())
-                    .or_default() |= is_exec;
+                *grants.path_exec_map.entry(grant_path.clone()).or_default() |= is_exec;
             }
 
             if is_write {
@@ -560,13 +560,11 @@ fn remove_grants_covered_by_blanket_cwd_rx(grants: &mut FilesystemGrants) {
     let read_only_paths: Vec<_> = grants
         .policy_read_paths
         .iter()
-        .filter(|path| !path.is_absolute() && !is_path_executable(grants, path))
+        .filter(|path| !path.is_absolute())
         .cloned()
         .collect();
-    let mut read_paths = std::mem::take(&mut grants.policy_read_paths);
-    read_paths.retain(|path| {
+    grants.policy_read_exec_paths.retain(|path| {
         path.is_absolute()
-            || !is_path_executable(grants, path)
             || path
                 .components()
                 .any(|component| component == Component::ParentDir)
@@ -574,27 +572,31 @@ fn remove_grants_covered_by_blanket_cwd_rx(grants: &mut FilesystemGrants) {
                 .iter()
                 .any(|parent| parent == Path::new(".") || path.starts_with(parent))
     });
-    grants.policy_read_paths = read_paths;
 }
 
-// Reduce an absolute or CWD-relative grant set: remove grants covered by ancestors or
-// other permission classes, and preserve read versus read/execute exceptions.
+// Remove grants whose access is already provided by another grant.
+// Keep separate grants for RX children located under RO parents.
 // Examples:
 // - Read /data + Read /data/config -> Read /data.
 // - ReadWrite /data + Read /data/config -> ReadWrite /data.
 // - Device /dev/kvm + ReadWrite /dev/kvm -> Device /dev/kvm.
 // - Read /data + ReadExec /data/tool -> keep both permission groups.
 fn minimize_filesystem_grants(grants: &mut FilesystemGrants) {
+    grants
+        .policy_read_paths
+        .append(&mut grants.policy_read_exec_paths);
     // Collect files observed without execute permission.
-    let non_executable_paths = grants
-        .path_executability_map
+    let non_exec_paths = grants
+        .path_exec_map
         .iter()
         .filter(|(_, executable)| !**executable)
         .map(|(path, _)| path);
 
-    // Prevent read grants from adding execution access to writable paths,
-    // devices, or files observed without execute permission.
-    // Example: RO /data containing RW /data/output makes /data non-executable.
+    // A read grant defaults to RX when execution metadata is unknown.
+    // Mark it as RO if an RW grant, device grant, or file observed without
+    // execute permission is at or below its path.
+    // Example: RX /data + RW /data/output -> RO /data + RW /data/output.
+    // This prevents /data's default X from also applying to /data/output.
     grants.non_exec_paths.extend(
         grants
             .policy_read_paths
@@ -604,7 +606,7 @@ fn minimize_filesystem_grants(grants: &mut FilesystemGrants) {
                     .policy_read_write_paths
                     .iter()
                     .chain(&grants.policy_device_paths)
-                    .chain(non_executable_paths.clone())
+                    .chain(non_exec_paths.clone())
                     .any(|restricted| restricted.starts_with(path))
             })
             .cloned(),
@@ -620,13 +622,13 @@ fn minimize_filesystem_grants(grants: &mut FilesystemGrants) {
     // Example: RW /data + RO /data/config -> RW /data.
     // Keep RO /data + RW /data/output so the writable exception remains.
     grants.policy_read_paths.retain(|path| {
-        !is_covered(path, &grants.policy_read_write_paths)
+        !is_path_covered_by_grants(path, &grants.policy_read_write_paths)
             && !grants.policy_device_paths.contains(path)
     });
 
     // Separate read grants by execution permission so collapsing paths within
     // each group preserves executable exceptions under non-executable parents.
-    let (executable, read_only): (BTreeSet<_>, BTreeSet<_>) = grants
+    let (read_exec_paths, read_paths): (BTreeSet<_>, BTreeSet<_>) = grants
         .policy_read_paths
         .iter()
         .cloned()
@@ -634,8 +636,8 @@ fn minimize_filesystem_grants(grants: &mut FilesystemGrants) {
 
     // Within each permission group, remove descendants covered by an ancestor.
     // Example: RO /data + RO /data/config -> RO /data.
-    grants.policy_read_paths = collapse_paths(&read_only);
-    grants.policy_read_paths.extend(collapse_paths(&executable));
+    grants.policy_read_paths = collapse_paths(&read_paths);
+    grants.policy_read_exec_paths = collapse_paths(&read_exec_paths);
     grants.policy_read_write_paths = collapse_paths(&grants.policy_read_write_paths);
 }
 
@@ -670,16 +672,12 @@ fn is_path_executable(grants: &FilesystemGrants, path: &Path) -> bool {
     if path.starts_with("/sys") || grants.non_exec_paths.contains(path) {
         return false;
     }
-    grants
-        .path_executability_map
-        .get(path)
-        .copied()
-        .unwrap_or_else(|| {
-            !grants
-                .non_exec_paths
-                .iter()
-                .any(|parent| path.starts_with(parent))
-        })
+    grants.path_exec_map.get(path).copied().unwrap_or_else(|| {
+        !grants
+            .non_exec_paths
+            .iter()
+            .any(|parent| path.starts_with(parent))
+    })
 }
 
 // Track socket activity and endpoints to infer the required network access.
@@ -840,7 +838,7 @@ fn widen_network_fd(fd: i64, scope: sandbox::Network, trace_analysis: &mut Trace
 fn collapse_paths(paths: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
     let mut collapsed_paths = BTreeSet::new();
     for path in paths {
-        if !is_covered(path, &collapsed_paths) {
+        if !is_path_covered_by_grants(path, &collapsed_paths) {
             collapsed_paths.insert(path.clone());
         }
     }
@@ -850,7 +848,7 @@ fn collapse_paths(paths: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
 // Check whether a grant matches the path or is its ancestor.
 // If either path contains `..`, return true only when both paths are equal.
 // For example, /data does not cover /data/../secret.
-fn is_covered(path: &Path, paths: &BTreeSet<PathBuf>) -> bool {
+fn is_path_covered_by_grants(path: &Path, paths: &BTreeSet<PathBuf>) -> bool {
     paths.iter().any(|grant| {
         path == grant
             || (!path
@@ -977,21 +975,9 @@ fn render_profile(
 fn render_filesystem_grants(source: &mut String, trace_analysis: &TraceAnalysis) {
     let mut groups: BTreeMap<&str, Vec<&Path>> = BTreeMap::new();
     let grants = &trace_analysis.policy_filesystem;
-    for path in &grants.policy_read_paths {
-        let method = if !is_path_executable(grants, path)
-            || grants
-                .policy_device_paths
-                .iter()
-                .chain(&grants.policy_read_write_paths)
-                .any(|restricted| restricted.starts_with(path))
-        {
-            "read"
-        } else {
-            "read_exec"
-        };
-        groups.entry(method).or_default().push(path);
-    }
     for (method, paths) in [
+        ("read", &grants.policy_read_paths),
+        ("read_exec", &grants.policy_read_exec_paths),
         ("read_write", &grants.policy_read_write_paths),
         ("device", &grants.policy_device_paths),
     ] {
@@ -1721,6 +1707,7 @@ mod tests {
             .extend([".", "libc.so.6", "glibc-hwcaps/x86-64-v2/libc.so.6"].map(PathBuf::from));
         normalize_filesystem_grants(&mut analysis);
         assert!(analysis.policy_filesystem.policy_read_paths.is_empty());
+        assert!(analysis.policy_filesystem.policy_read_exec_paths.is_empty());
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         assert!(source.contains("cwd.to_str().unwrap_or_default()"));
         for path in [".", "libc.so.6", "glibc-hwcaps/x86-64-v2/libc.so.6"] {
@@ -1739,10 +1726,11 @@ mod tests {
                 "alias/../tool",
                 "../outside",
                 "library.so",
+                "/outside/tool",
             ]
             .map(PathBuf::from),
         );
-        analysis.policy_filesystem.path_executability_map.extend([
+        analysis.policy_filesystem.path_exec_map.extend([
             (PathBuf::from("config"), false),
             (PathBuf::from("data/tool"), true),
         ]);
@@ -1757,7 +1745,11 @@ mod tests {
         normalize_filesystem_grants(&mut analysis);
         assert_eq!(
             analysis.policy_filesystem.policy_read_paths,
-            ["data", "data/tool", "config", "alias/../tool", "../outside"]
+            ["data", "config"].map(PathBuf::from).into()
+        );
+        assert_eq!(
+            analysis.policy_filesystem.policy_read_exec_paths,
+            ["data/tool", "alias/../tool", "../outside", "/outside/tool"]
                 .map(PathBuf::from)
                 .into()
         );
@@ -1768,12 +1760,15 @@ mod tests {
             ("read_exec", "data/tool"),
             ("read_exec", "alias/../tool"),
             ("read_exec", "../outside"),
+            ("read_exec", "/outside/tool"),
             ("read_write", "data/state"),
             ("device", "data/device"),
         ] {
             assert!(has_generated_grant(&source, method, path), "{source}");
         }
         assert!(!has_generated_grant(&source, "read_exec", "library.so"));
+        normalize_filesystem_grants(&mut analysis);
+        assert_eq!(render_profile("vm", "vm_worker", &analysis, &[]), source);
     }
 
     #[test]
@@ -1785,7 +1780,7 @@ mod tests {
             .extend([".", "tool", "/outside/tool"].map(PathBuf::from));
         analysis
             .policy_filesystem
-            .path_executability_map
+            .path_exec_map
             .extend([(PathBuf::from("."), false), (PathBuf::from("tool"), true)]);
         normalize_filesystem_grants(&mut analysis);
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
@@ -1805,7 +1800,7 @@ mod tests {
             .policy_filesystem
             .policy_read_paths
             .extend(["/data", "/data/tool", "data/tool", "/state", "library"].map(PathBuf::from));
-        analysis.policy_filesystem.path_executability_map.extend([
+        analysis.policy_filesystem.path_exec_map.extend([
             (PathBuf::from("/data"), false),
             (PathBuf::from("/data/tool"), true),
         ]);
@@ -1841,7 +1836,7 @@ mod tests {
             .insert(PathBuf::from("library.so"));
         analysis
             .policy_filesystem
-            .path_executability_map
+            .path_exec_map
             .insert(PathBuf::from("library.so"), false);
         for prefix in ["/captured-only/", ""] {
             let grants = &mut analysis.policy_filesystem;
@@ -1855,11 +1850,11 @@ mod tests {
         normalize_filesystem_grants(&mut analysis);
         assert_eq!(
             analysis.policy_filesystem.policy_read_paths,
-            BTreeSet::from([
-                PathBuf::from("library.so"),
-                PathBuf::from("/sys/example"),
-                PathBuf::from("/captured-only/library.so"),
-            ])
+            BTreeSet::from([PathBuf::from("library.so"), PathBuf::from("/sys/example"),])
+        );
+        assert_eq!(
+            analysis.policy_filesystem.policy_read_exec_paths,
+            BTreeSet::from([PathBuf::from("/captured-only/library.so")])
         );
         assert_eq!(
             analysis.policy_filesystem.policy_read_write_paths,
@@ -2139,7 +2134,8 @@ mod tests {
                 "path": "/captured-only/device", "type": "character_device"
             }
         }));
-        let analysis = analyze_events(&events);
+        let mut analysis = analyze_events(&events);
+        normalize_filesystem_grants(&mut analysis);
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         for (name, flags, retval) in cases {
             let path = format!("/captured-only/{name}");
@@ -2256,7 +2252,7 @@ mod tests {
 
     #[test]
     fn observed_files_do_not_grant_their_parent_directory() {
-        let analysis = analyze_events(&[
+        let mut analysis = analyze_events(&[
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 5,
@@ -2282,13 +2278,14 @@ mod tests {
                 PathBuf::from("/etc/missing"),
             ])
         );
+        normalize_filesystem_grants(&mut analysis);
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         assert!(!has_generated_grant(&source, "read_exec", "/etc"));
     }
 
     #[test]
     fn observed_read_directory_allows_non_executable_exact_write_exception() {
-        let analysis = analyze_events(&[
+        let mut analysis = analyze_events(&[
             serde_json::json!({
                 "event": "syscall", "syscall": "openat",
                 "args": [AT_FDCWD, 0, 0, 0, 0, 0], "result": 5,
@@ -2301,6 +2298,7 @@ mod tests {
                 "decoded_args": {"path": "/captured-only/config/state"}
             }),
         ]);
+        normalize_filesystem_grants(&mut analysis);
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
         assert!(has_generated_grant(
             &source,
@@ -2377,7 +2375,8 @@ mod tests {
                 "decoded_args": {"path": format!("/captured-only/{name}")},
                 "path_metadata": metadata
             }));
-            let analysis = analyze_events(&events);
+            let mut analysis = analyze_events(&events);
+            normalize_filesystem_grants(&mut analysis);
             let source = render_profile("vm", "vm_worker", &analysis, &[]);
             assert!(has_generated_grant(
                 &source,
@@ -3346,7 +3345,7 @@ mod tests {
             BTreeSet::from([PathBuf::from("sev"), PathBuf::from("vfio/vfio")])
         );
         assert_eq!(
-            analysis.policy_filesystem.policy_read_paths,
+            analysis.policy_filesystem.policy_read_exec_paths,
             BTreeSet::from([PathBuf::from("/devices/unknown")])
         );
         let source = render_profile("vm", "vm_worker", &analysis, &[]);
@@ -3416,7 +3415,7 @@ mod tests {
                 .observed_filesystem_paths
                 .contains("/capture/container-a/lib/plugin.so, RO, ENOENT")
         );
-        assert!(!is_covered(
+        assert!(!is_path_covered_by_grants(
             Path::new("links/../data"),
             &BTreeSet::from([PathBuf::from("links")])
         ));
