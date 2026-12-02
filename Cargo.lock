@@ -7767,6 +7767,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandbox_profiler"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "fs-err",
+ "libc",
+ "pal_tracer",
+ "sandbox",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "save_restore_derive"
 version = "0.0.0"
 dependencies = [
